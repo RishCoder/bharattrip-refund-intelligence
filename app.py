@@ -273,8 +273,8 @@ elif page=='Master Ticket Register':
         st.markdown('#### Finance processing (read-only to Support)')
         st.json({'Finance owner':row.finance_owner,'Supplier status':row.supplier_status,'Approved amount':None if pd.isna(row.approved_amount) else row.approved_amount,'Deduction':None if pd.isna(row.deduction_amount) else row.deduction_amount,'Payout status':row.payout_status,'Actual paid':None if pd.isna(row.actual_paid) else row.actual_paid,'Payout reference':row.payout_reference})
         with conn() as c:
-            interactions=pd.read_sql_query('SELECT created_at,channel,direction,summary FROM interactions WHERE master_id=? ORDER BY created_at DESC',(chosen,))
-            audits=pd.read_sql_query('SELECT created_at,actor,action,details FROM audit WHERE master_id=? ORDER BY created_at DESC',(chosen,))
+            interactions=pd.read_sql_query('SELECT created_at,channel,direction,summary FROM interactions WHERE master_id=? ORDER BY created_at DESC',c,params=(chosen,))
+            audits=pd.read_sql_query('SELECT created_at,actor,action,details FROM audit WHERE master_id=? ORDER BY created_at DESC',c,params=(chosen,))
         t1,t2=st.tabs(['Interactions','Audit history'])
         with t1: st.dataframe(interactions,use_container_width=True,hide_index=True)
         with t2: st.dataframe(audits,use_container_width=True,hide_index=True)
