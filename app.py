@@ -98,7 +98,9 @@ def local_extract(text, channel):
         reason='Flight cancellation'
     elif re.search(r'\b(schedule change|reschedule|time change)\b',text,re.I):
         reason='Schedule change'
-    refund_type='Partial' if re.search(r'\bpartial(?:\s+refund)?\b',text,re.I) else ('Full' if re.search(r'\bfull(?:\s+refund)?\b',text,re.I) else 'Not Specified')
+    explicit_partial=re.search(r'\bpartial\s+refund\b|\brefund\s+type\s*(?:is|[:=])\s*partial\b',text,re.I)
+    explicit_full=re.search(r'\bfull\s+refund\b|\brefund\s+type\s*(?:is|[:=])\s*full\b',text,re.I)
+    refund_type='Partial' if explicit_partial else ('Full' if explicit_full else 'Not Specified')
 
     missing=[]
     if not booking: missing.append('Booking ID')
@@ -142,10 +144,14 @@ def ai_extract(text, channel):
         data=json.loads(re.search(r'\{.*\}',raw,re.S).group(0))
         keys=['booking_id','agent_id','agent_name','agency_name','agent_email','passenger','route','requested_amount','booking_amount','refund_reason','refund_type']
         data={k:data.get(k) for k in keys}
-        if not data.get('refund_type'): data['refund_type']='Not Specified'
+        explicit_partial=re.search(r'\bpartial\s+refund\b|\brefund\s+type\s*(?:is|[:=])\s*partial\b',text,re.I)
+        explicit_full=re.search(r'\bfull\s+refund\b|\brefund\s+type\s*(?:is|[:=])\s*full\b',text,re.I)
+        data['refund_type']='Partial' if explicit_partial else ('Full' if explicit_full else 'Not Specified')
         required=['booking_id','agent_id','agent_email','passenger','route']
         missing=[x.replace('_',' ').title() for x in required if not data.get(x)]
         data['provenance']={k:('Extracted' if data.get(k) else 'Not provided') for k in keys}
+        if data.get('refund_reason'): data['provenance']['refund_reason']='Inferred from message'
+        if data.get('refund_type') in ['Full','Partial']: data['provenance']['refund_type']='Explicitly stated'
         data.update({'missing':missing,'confidence':0.85 if len(missing)<=1 else 0.65,'method':'LLM-assisted extraction (review required)'})
         return data
     except Exception as e:
@@ -183,20 +189,20 @@ if page=='Dashboard':
         st.info('You can view all team tickets. Editing is limited to your assigned Support tickets and Support-owned fields.')
         tabs=st.tabs(['My Work','Team View','Finance Visibility'])
         with tabs[0]:
-            st.dataframe(mine[['master_id','booking_id','agent_name','channel','status','pending_reason','next_action','support_owner']],use_container_width=True,hide_index=True)
+            st.dataframe(mine[['master_id','booking_id','agent_name','agency_name','channel','status','pending_reason','next_action','support_owner']],use_container_width=True,hide_index=True)
         with tabs[1]:
-            st.dataframe(team[['master_id','booking_id','agent_name','channel','status','support_owner','finance_owner','updated_at']],use_container_width=True,hide_index=True)
+            st.dataframe(team[['master_id','booking_id','agent_name','agency_name','channel','status','support_owner','finance_owner','updated_at']],use_container_width=True,hide_index=True)
         with tabs[2]:
             st.dataframe(team[['master_id','finance_owner','supplier_status','approved_amount','deduction_amount','payout_status','actual_paid','payout_reference']],use_container_width=True,hide_index=True)
     elif role=='Finance':
         cols=st.columns(5)
         for col,(label,val) in zip(cols,[('Awaiting Finance',len(df[df.status=='Submitted to Finance'])),('In Finance review',len(df[df.status=='Finance Review'])),('Pending supplier',len(df[(df.status=='Pending Supplier') | (df.supplier_status=='Awaiting supplier')])),('Awaiting payout',len(df[df.status=='Approved – Awaiting Payout'])),('Failed / pending payout',len(df[df.payout_status=='Failed']))]): col.metric(label,val)
         st.warning('Finance owns refund decisions, approved amounts, deductions and payout records.')
-        st.dataframe(df[['master_id','booking_id','agent_name','status','finance_owner','supplier_status','approved_amount','payout_status']],use_container_width=True,hide_index=True)
+        st.dataframe(df[['master_id','booking_id','agent_name','agency_name','status','finance_owner','supplier_status','approved_amount','payout_status']],use_container_width=True,hide_index=True)
     else:
         cols=st.columns(4)
         for col,(label,val) in zip(cols,[('Master tickets',len(df)),('Open',len(df[~df.status.isin(['Closed','Refund Processed','Rejected'])])),('Processed',len(df[df.status=='Refund Processed'])),('Reopened',len(df[df.status=='Reopened – Reconsideration']))]): col.metric(label,val)
-        st.dataframe(df[['master_id','booking_id','agent_name','status','support_owner','finance_owner','channel','created_at']],use_container_width=True,hide_index=True)
+        st.dataframe(df[['master_id','booking_id','agent_name','agency_name','status','support_owner','finance_owner','channel','created_at']],use_container_width=True,hide_index=True)
     st.subheader('Ticket status distribution')
     if not df.empty: st.bar_chart(df.status.value_counts())
 
@@ -255,13 +261,13 @@ elif page=='Master Ticket Register':
         for col in ['master_id','booking_id','agent_id','agent_name']:
             mask=mask | view[col].astype(str).str.contains(search,case=False,na=False)
         view=view[mask]
-    st.dataframe(view[['master_id','booking_id','agent_name','agent_id','channel','status','support_owner','finance_owner','pending_reason','next_action','updated_at']],use_container_width=True,hide_index=True)
+    st.dataframe(view[['master_id','booking_id','agent_name','agency_name','agent_id','channel','status','support_owner','finance_owner','pending_reason','next_action','updated_at']],use_container_width=True,hide_index=True)
     if not view.empty:
         chosen=st.selectbox('Open master ticket',view.master_id.tolist())
         row=view[view.master_id==chosen].iloc[0]
         st.markdown(f'### {chosen} — {row.status}')
         a,b,c=st.columns(3)
-        a.write('**Agent**'); a.write(f"{row.agent_name} ({row.agent_id})"); a.write(str(row.agent_email))
+        a.write('**Agent / Agency**'); a.write(f"{row.agent_name or 'Name not provided'} ({row.agent_id})"); a.write(f"Agency: {row.agency_name or 'Not provided'}"); a.write(str(row.agent_email))
         b.write('**Booking**'); b.write(str(row.booking_id)); b.write(str(row.passenger)); b.write(str(row.route))
         c.write('**Request**'); c.write(str(row.channel)); c.write(str(row.refund_reason)); c.write(money(row.requested_amount))
         st.markdown('#### Finance processing (read-only to Support)')
