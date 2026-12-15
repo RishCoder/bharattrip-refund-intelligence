@@ -273,15 +273,23 @@ elif page=='Master Ticket Register':
         st.markdown('#### Finance processing (read-only to Support)')
         st.json({'Finance owner':row.finance_owner,'Supplier status':row.supplier_status,'Approved amount':None if pd.isna(row.approved_amount) else row.approved_amount,'Deduction':None if pd.isna(row.deduction_amount) else row.deduction_amount,'Payout status':row.payout_status,'Actual paid':None if pd.isna(row.actual_paid) else row.actual_paid,'Payout reference':row.payout_reference})
         with conn() as c:
-            interactions=pd.read_sql_query('SELECT created_at,channel,direction,summary FROM interactions WHERE master_id=? ORDER BY created_at DESC',c,params=(chosen,))
+            interactions=pd.read_sql_query('SELECT created_at,channel,direction,summary,source_text FROM interactions WHERE master_id=? ORDER BY created_at DESC',c,params=(chosen,))
             audits=pd.read_sql_query('SELECT created_at,actor,action,details FROM audit WHERE master_id=? ORDER BY created_at DESC',c,params=(chosen,))
         t1,t2=st.tabs(['Interactions','Audit history'])
-        with t1: st.dataframe(interactions,use_container_width=True,hide_index=True)
+        with t1:
+            st.dataframe(interactions[['created_at','channel','direction','summary']],use_container_width=True,hide_index=True)
+            st.markdown('#### Original message and interaction content')
+            for _, interaction in interactions.iterrows():
+                title=f"{interaction['created_at']} • {interaction['channel']} • {interaction['summary']}"
+                with st.expander(title):
+                    st.text(interaction['source_text'] or 'No message content was stored for this interaction.')
         with t2: st.dataframe(audits,use_container_width=True,hide_index=True)
         st.divider(); st.markdown('#### Authorized actions')
         if role=='Support' and row.support_owner==user:
             with st.form('support_update'):
-                new_status=st.selectbox('Support status', [s for s in STATUSES if s in ['Verification Required','Pending Information','Ready for Finance','Submitted to Finance','Pending Information – Finance','Closed','Reopened – Reconsideration']],index=0)
+                support_status_options=[s for s in STATUSES if s in ['Verification Required','Pending Information','Ready for Finance','Submitted to Finance','Pending Information – Finance','Closed','Reopened – Reconsideration']]
+                support_status_index=support_status_options.index(row.status) if row.status in support_status_options else 0
+                new_status=st.selectbox('Support status',support_status_options,index=support_status_index)
                 pending=st.text_input('Pending reason',value='' if pd.isna(row.pending_reason) else str(row.pending_reason))
                 next_action=st.text_input('Next action',value='' if pd.isna(row.next_action) else str(row.next_action))
                 if st.form_submit_button('Save Support update'):
