@@ -218,6 +218,12 @@ elif page=='New Request Intake':
         st.session_state['extraction']=result
         st.session_state['source_text']=source
         st.session_state['source_channel']=channel
+        # Clear previously edited field widgets so a new message cannot reuse
+        # values from the last extraction.
+        for field in ['booking_id','agent_id','agent_name','agency_name','agent_email',
+                      'passenger','route','booking_amount','requested_amount',
+                      'refund_reason','refund_type']:
+            st.session_state.pop('edit_'+field,None)
         for key in ['duplicate_candidate','duplicate_verification_outcome','duplicate_verification_notes']:
             st.session_state.pop(key,None)
     if 'extraction' in st.session_state:
