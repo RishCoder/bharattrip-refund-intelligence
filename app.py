@@ -85,14 +85,22 @@ def local_extract(text, channel):
     amount=grab(r'\b(?:requested\s+refund\s+amount|refund\s+amount|refund)\s*(?:is\s+|[:=]\s*)?(?:INR|Rs\.?|₹)?\s*([0-9][0-9,]*(?:\.\d{1,2})?)')
     booking_amount=grab(r'\b(?:total\s+booking\s+amount|booking\s+amount)\s*(?:is\s+|[:=]\s*)?(?:INR|Rs\.?|₹)?\s*([0-9][0-9,]*(?:\.\d{1,2})?)')
 
+    # Prefer an explicit city route. Do not mistake a code embedded in the
+    # Booking ID (for example BK-PUN-GOI-5501) for an airport-pair route.
     route=None
-    airport=re.search(r'\b([A-Z]{3})\s*[-–]\s*([A-Z]{3})\b',text)
-    if airport:
-        route=f'{airport.group(1)}-{airport.group(2)}'
+    city=re.search(r"\bfrom\s+([A-Z][A-Za-z .'-]{1,35}?)\s+to\s+([A-Z][A-Za-z .'-]{1,35}?)(?=[.,;\n]|$)",text,re.I)
+    if city:
+        route=f'{city.group(1).strip()} to {city.group(2).strip()}'
     else:
-        city=re.search(r"\b(?:from\s+)?([A-Z][A-Za-z .'-]{1,35}?)\s+to\s+([A-Z][A-Za-z .'-]{1,35}?)(?=[.,;\n]|$)",text)
-        if city:
-            route=f'{city.group(1).strip()} to {city.group(2).strip()}'
+        labelled_city=re.search(r"\b(?:route|sector)\s*(?:is\s+|[:=#-]\s*)?([A-Z][A-Za-z .'-]{1,35}?)\s+to\s+([A-Z][A-Za-z .'-]{1,35}?)(?=[.,;\n]|$)",text,re.I)
+        labelled_airport=re.search(r'\b(?:route|sector)\s*(?:is\s+|[:=#-]\s*)?([A-Z]{3})\s*[-–]\s*([A-Z]{3})\b',text,re.I)
+        standalone_airport=re.search(r'(?<![A-Z0-9-])([A-Z]{3})\s*[-–]\s*([A-Z]{3})(?![A-Z0-9-])',text,re.I)
+        if labelled_city:
+            route=f'{labelled_city.group(1).strip()} to {labelled_city.group(2).strip()}'
+        elif labelled_airport:
+            route=f'{labelled_airport.group(1).upper()}-{labelled_airport.group(2).upper()}'
+        elif standalone_airport:
+            route=f'{standalone_airport.group(1).upper()}-{standalone_airport.group(2).upper()}'
 
     passenger=grab(r'\b(?:passenger|traveller|traveler)\s*(?:full\s*)?(?:name|reference)\s*(?:is\s+|[:=]\s*)([A-Z][a-z]+(?:[ -][A-Z][a-z]+){1,3})(?=[,.;\n]|$)')
     segment=grab(r'\b(?:flight\s*)?segment(?:\s*id)?\s*(?:is\s+|[:=]\s*)([A-Z0-9][A-Z0-9-]{1,})')
@@ -148,6 +156,9 @@ def ai_extract(text, channel):
         data=json.loads(re.search(r'\{.*\}',raw,re.S).group(0))
         keys=['booking_id','agent_id','agent_name','agency_name','agent_email','passenger','segment','route','requested_amount','booking_amount','refund_reason','refund_type']
         data={k:data.get(k) for k in keys}
+        rule_based_route=local_extract(text,channel).get('route')
+        if rule_based_route:
+            data['route']=rule_based_route
         explicit_partial=re.search(r'\bpartial\s+refund\b|\brefund\s+type\s*(?:is|[:=])\s*partial\b',text,re.I)
         explicit_full=re.search(r'\bfull\s+refund\b|\brefund\s+type\s*(?:is|[:=])\s*full\b',text,re.I)
         data['refund_type']='Partial' if explicit_partial else ('Full' if explicit_full else 'Not Specified')
@@ -221,9 +232,27 @@ def backfill_verified_followup_fields():
                 log(c,interaction['master_id'],'System','Master ticket backfilled from verified follow-up',
                     f'Interaction ID={interaction["interaction_id"]}; blank fields populated: '+', '.join(filled))
 
+def correct_routes_copied_from_booking_ids():
+    """Correct legacy route values that were accidentally matched inside Booking IDs."""
+    with conn() as c:
+        rows=c.execute('SELECT master_id,booking_id,route,source_text FROM tickets').fetchall()
+        for row in rows:
+            if is_blank_value(row['booking_id']) or is_blank_value(row['route']) or not row['source_text']:
+                continue
+            old_route=str(row['route']).strip()
+            if old_route.upper() not in str(row['booking_id']).upper():
+                continue
+            corrected=local_extract(row['source_text'],'').get('route')
+            if corrected and corrected.casefold()!=old_route.casefold():
+                now=datetime.now().isoformat(timespec='seconds')
+                c.execute('UPDATE tickets SET route=?,updated_at=? WHERE master_id=?',(corrected,now,row['master_id']))
+                log(c,row['master_id'],'System','Route corrected from original request text',
+                    f'Previous route={old_route}; corrected route={corrected}; booking ID retained={row["booking_id"]}')
+
 st.set_page_config(page_title='BharatTrip Refund Operations PoC',page_icon='✈️',layout='wide')
 init_db()
 backfill_verified_followup_fields()
+correct_routes_copied_from_booking_ids()
 st.title('✈️ BharatTrip | AI Refund Operations PoC')
 st.caption('Functional proof of concept • Synthetic demo data • Notifications are simulated')
 with st.sidebar:
@@ -461,8 +490,8 @@ elif page=='Master Ticket Register':
         st.markdown(f'### {chosen} — {row.status}')
         a,b,c=st.columns(3)
         a.write('**Agent / Agency**'); a.write(f"{display_value(row.agent_name)} ({display_value(row.agent_id)})"); a.write(f"Agency: {display_value(row.agency_name)}"); a.write(display_value(row.agent_email))
-        b.write('**Booking**'); b.write(display_value(row.booking_id)); b.write(display_value(row.passenger)); b.write(display_value(row.route)); b.write(f"Segment: {display_value(row.segment)}")
-        c.write('**Request**'); c.write(display_value(row.channel)); c.write(display_value(row.refund_reason)); c.write(money(row.requested_amount)); c.write(f"Refund type: {display_value(row.refund_type)}")
+        b.write('**Booking**'); b.write(display_value(row.booking_id)); b.write(display_value(row.passenger)); b.write(f"Route: {display_value(row.route)}"); b.write(f"Segment: {display_value(row.segment)}"); b.write(f"Total booking amount: {money(row.booking_amount)}")
+        c.write('**Request**'); c.write(display_value(row.channel)); c.write(display_value(row.refund_reason)); c.write(f"Requested refund amount: {money(row.requested_amount)}"); c.write(f"Refund type: {display_value(row.refund_type)}")
         st.markdown('#### Finance processing (read-only to Support)')
         st.json({'Finance owner':row.finance_owner,'Supplier status':row.supplier_status,'Approved amount':None if pd.isna(row.approved_amount) else row.approved_amount,'Deduction':None if pd.isna(row.deduction_amount) else row.deduction_amount,'Payout status':row.payout_status,'Actual paid':None if pd.isna(row.actual_paid) else row.actual_paid,'Payout reference':row.payout_reference})
         with conn() as c:
