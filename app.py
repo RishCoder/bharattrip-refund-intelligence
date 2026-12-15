@@ -28,7 +28,7 @@ def init_db():
           agent_id TEXT, agent_name TEXT, agent_email TEXT, booking_id TEXT, passenger TEXT,
           segment TEXT, route TEXT, booking_amount REAL, refund_type TEXT, refund_reason TEXT,
           requested_amount REAL, currency TEXT, status TEXT, support_owner TEXT, finance_owner TEXT,
-          pending_reason TEXT, next_action TEXT, followup_date TEXT, finance_ack_at TEXT,
+          pending_reason TEXT, next_action TEXT, followup_date TEXT, finance_submitted_at TEXT, finance_ack_at TEXT,
           supplier_status TEXT, approved_amount REAL, deduction_amount REAL, deduction_reason TEXT,
           payout_status TEXT, actual_paid REAL, payout_reference TEXT, extraction_method TEXT,
           confidence REAL, source_text TEXT, updated_at TEXT)''')
@@ -43,6 +43,8 @@ def init_db():
         columns={row['name'] for row in c.execute('PRAGMA table_info(tickets)').fetchall()}
         if 'agency_name' not in columns:
             c.execute('ALTER TABLE tickets ADD COLUMN agency_name TEXT')
+        if 'finance_submitted_at' not in columns:
+            c.execute('ALTER TABLE tickets ADD COLUMN finance_submitted_at TEXT')
         n=c.execute('SELECT COUNT(*) n FROM tickets').fetchone()['n']
         if n==0: seed(c)
 
@@ -253,10 +255,22 @@ if page=='Dashboard':
         with tabs[2]:
             st.dataframe(team[['master_id','finance_owner','supplier_status','approved_amount','deduction_amount','payout_status','actual_paid','payout_reference']],use_container_width=True,hide_index=True)
     elif role=='Finance':
+        ack_pending=df[(df.status=='Submitted to Finance') & (df.finance_ack_at.isna() | (df.finance_ack_at.astype(str).str.strip()==''))]
         cols=st.columns(5)
-        for col,(label,val) in zip(cols,[('Awaiting Finance',len(df[df.status=='Submitted to Finance'])),('In Finance review',len(df[df.status=='Finance Review'])),('Pending supplier',len(df[(df.status=='Pending Supplier') | (df.supplier_status=='Awaiting supplier')])),('Awaiting payout',len(df[df.status=='Approved – Awaiting Payout'])),('Failed / pending payout',len(df[df.payout_status=='Failed']))]): col.metric(label,val)
+        metrics=[
+            ('Awaiting acknowledgement',len(ack_pending)),
+            ('In Finance review',len(df[df.status=='Finance Review'])),
+            ('Pending supplier',len(df[(df.status=='Pending Supplier') | (df.supplier_status=='Awaiting supplier')])),
+            ('Awaiting payout',len(df[df.status=='Approved – Awaiting Payout'])),
+            ('Failed / pending payout',len(df[df.payout_status=='Failed']))
+        ]
+        for col,(label,val) in zip(cols,metrics): col.metric(label,val)
         st.warning('Finance owns refund decisions, approved amounts, deductions and payout records.')
-        st.dataframe(df[['master_id','booking_id','agent_name','agency_name','status','finance_owner','supplier_status','approved_amount','payout_status']],use_container_width=True,hide_index=True)
+        finance_queue=df.copy()
+        finance_queue['_ack_pending']=((finance_queue.status=='Submitted to Finance') & (finance_queue.finance_ack_at.isna() | (finance_queue.finance_ack_at.astype(str).str.strip()=='')))
+        finance_queue=finance_queue.sort_values(by=['_ack_pending','created_at'],ascending=[False,True]).drop(columns=['_ack_pending'])
+        st.caption('Unacknowledged handoffs are displayed first for Finance review.')
+        st.dataframe(finance_queue[['master_id','booking_id','agent_name','agency_name','status','finance_owner','finance_submitted_at','finance_ack_at','supplier_status','approved_amount','payout_status']],use_container_width=True,hide_index=True)
     else:
         cols=st.columns(4)
         for col,(label,val) in zip(cols,[('Master tickets',len(df)),('Open',len(df[~df.status.isin(['Closed','Refund Processed','Rejected'])])),('Processed',len(df[df.status=='Refund Processed'])),('Reopened',len(df[df.status=='Reopened – Reconsideration']))]): col.metric(label,val)
@@ -477,30 +491,67 @@ elif page=='Master Ticket Register':
                     if st.form_submit_button('Save Support update'):
                         if new_status=='Closed' and row.status not in ['Refund Processed','Rejected']:
                             st.error('Closure blocked: Finance outcome must be recorded before Support closes the master ticket.')
+                        elif new_status=='Submitted to Finance' and row.status!='Ready for Finance':
+                            st.error('Complete Support verification and move the ticket to Ready for Finance before submitting it to Finance.')
+                        elif new_status=='Submitted to Finance' and any(is_blank_value(getattr(row,field)) for field in ['booking_id','agent_id','agent_name','agent_email','passenger','route']):
+                            required_labels={'booking_id':'Booking ID','agent_id':'Travel Agent ID','agent_name':'Agent name','agent_email':'Agent email','passenger':'Passenger','route':'Route'}
+                            missing_handoff=[label for field,label in required_labels.items() if is_blank_value(getattr(row,field))]
+                            st.error('Finance handoff blocked. Collect the following required information first: '+', '.join(missing_handoff)+'.')
                         else:
+                            now=datetime.now().isoformat(timespec='seconds')
                             with conn() as c:
-                                c.execute('UPDATE tickets SET status=?,pending_reason=?,next_action=?,updated_at=? WHERE master_id=?',(new_status,pending,next_action,datetime.now().isoformat(timespec='seconds'),chosen))
-                                log(c,chosen,user,'Support update',f'{new_status}; {pending}; {next_action}')
-                            st.success('Support update saved.'); st.rerun()
+                                if new_status=='Submitted to Finance':
+                                    c.execute('UPDATE tickets SET status=?,pending_reason=?,next_action=?,finance_submitted_at=?,finance_ack_at=NULL,finance_owner=NULL,updated_at=? WHERE master_id=?',(new_status,pending,next_action,now,now,chosen))
+                                    log(c,chosen,user,'Refund request submitted to Finance',f'Finance submitted at={now}; pending reason={pending}; next action={next_action}; awaiting Finance acknowledgement')
+                                else:
+                                    c.execute('UPDATE tickets SET status=?,pending_reason=?,next_action=?,updated_at=? WHERE master_id=?',(new_status,pending,next_action,now,chosen))
+                                    log(c,chosen,user,'Support update',f'{new_status}; {pending}; {next_action}')
+                            st.success('Refund request submitted to Finance. Awaiting Finance acknowledgement.' if new_status=='Submitted to Finance' else 'Support update saved.')
+                            st.rerun()
         elif role=='Finance':
-            with st.form('finance_update'):
-                finance_status=st.selectbox('Finance status',['Finance Review','Pending Supplier','Pending Approval','Pending Information – Finance','Refund Approved','Approved – Awaiting Payout','Refund Processed','Rejected'])
-                supplier=st.selectbox('Supplier confirmation',['Not started','Awaiting supplier','Confirmed','Not applicable'])
-                approved=st.text_input('Approved refund amount (INR)',value='' if pd.isna(row.approved_amount) else str(row.approved_amount))
-                deduction=st.text_input('Deduction amount (INR)',value='' if pd.isna(row.deduction_amount) else str(row.deduction_amount))
-                payout=st.selectbox('Payout status',['Not initiated','Processing','Processed','Failed'])
-                paid=st.text_input('Actual amount paid (INR)',value='' if pd.isna(row.actual_paid) else str(row.actual_paid))
-                pref=st.text_input('Payout transaction reference',value='' if pd.isna(row.payout_reference) else str(row.payout_reference))
-                reason=st.text_input('Decision / deduction / rejection remarks')
-                if st.form_submit_button('Save Finance decision'):
-                    try: av=float(approved) if approved.strip() else None; dv=float(deduction) if deduction.strip() else None; pv=float(paid) if paid.strip() else None
-                    except ValueError: st.error('Amounts must be numeric.'); st.stop()
-                    if finance_status=='Refund Processed' and (pv is None or not pref.strip()): st.error('Actual amount paid and payout transaction reference are mandatory.'); st.stop()
-                    if finance_status=='Rejected' and not reason.strip(): st.error('Rejection reason is mandatory.'); st.stop()
+            if row.status=='Submitted to Finance' and is_blank_value(row.finance_ack_at):
+                st.info('This refund request has been submitted by Support and is awaiting Finance acknowledgement.')
+                st.write(f"Submitted at: {display_value(row.finance_submitted_at)}")
+                if st.button('Acknowledge Finance handoff',type='primary',key=f'ack_{chosen}'):
+                    now=datetime.now().isoformat(timespec='seconds')
                     with conn() as c:
-                        c.execute('UPDATE tickets SET status=?,finance_owner=?,supplier_status=?,approved_amount=?,deduction_amount=?,payout_status=?,actual_paid=?,payout_reference=?,pending_reason=?,updated_at=? WHERE master_id=?',(finance_status,user,supplier,av,dv,payout,pv,pref or None,reason or None,datetime.now().isoformat(timespec='seconds'),chosen))
-                        log(c,chosen,user,'Finance decision',f'{finance_status}; approved={av}; payout={payout}; remarks={reason}')
-                    st.success('Finance update saved.'); st.rerun()
+                        current=c.execute('SELECT status,finance_ack_at FROM tickets WHERE master_id=?',(chosen,)).fetchone()
+                        if current is None or current['status']!='Submitted to Finance' or not is_blank_value(current['finance_ack_at']):
+                            st.warning('This handoff has already been acknowledged or its status has changed. Refresh the ticket.')
+                            st.stop()
+                        c.execute("UPDATE tickets SET status='Finance Review',finance_owner=?,finance_ack_at=?,updated_at=? WHERE master_id=?",(user,now,now,chosen))
+                        log(c,chosen,user,'Finance handoff acknowledged',f'Finance owner={user}; submitted at={display_value(row.finance_submitted_at)}; acknowledged at={now}')
+                    st.success('Finance handoff acknowledged. You now own this ticket for review.')
+                    st.rerun()
+            else:
+                with st.form('finance_update'):
+                    finance_status=st.selectbox('Finance status',['Finance Review','Pending Supplier','Pending Approval','Pending Information – Finance','Refund Approved','Approved – Awaiting Payout','Refund Processed','Rejected'],index=0)
+                    supplier=st.selectbox('Supplier confirmation',['Not started','Awaiting supplier','Confirmed','Not applicable'])
+                    approved=st.text_input('Approved refund amount (INR)',value='' if pd.isna(row.approved_amount) else str(row.approved_amount))
+                    deduction=st.text_input('Deduction amount (INR)',value='' if pd.isna(row.deduction_amount) else str(row.deduction_amount))
+                    payout=st.selectbox('Payout status',['Not initiated','Processing','Processed','Failed'])
+                    paid=st.text_input('Actual amount paid (INR)',value='' if pd.isna(row.actual_paid) else str(row.actual_paid))
+                    pref=st.text_input('Payout transaction reference',value='' if pd.isna(row.payout_reference) else str(row.payout_reference))
+                    reason=st.text_input('Decision / deduction / rejection remarks')
+                    if st.form_submit_button('Save Finance decision'):
+                        try:
+                            av=float(approved) if approved.strip() else None
+                            dv=float(deduction) if deduction.strip() else None
+                            pv=float(paid) if paid.strip() else None
+                        except ValueError:
+                            st.error('Amounts must be numeric.')
+                            st.stop()
+                        if finance_status=='Refund Processed' and (pv is None or not pref.strip()):
+                            st.error('Actual amount paid and payout transaction reference are mandatory.')
+                            st.stop()
+                        if finance_status=='Rejected' and not reason.strip():
+                            st.error('Rejection reason is mandatory.')
+                            st.stop()
+                        now=datetime.now().isoformat(timespec='seconds')
+                        with conn() as c:
+                            c.execute('UPDATE tickets SET status=?,finance_owner=?,supplier_status=?,approved_amount=?,deduction_amount=?,payout_status=?,actual_paid=?,payout_reference=?,pending_reason=?,updated_at=? WHERE master_id=?',(finance_status,user,supplier,av,dv,payout,pv,pref or None,reason or None,now,chosen))
+                            log(c,chosen,user,'Finance decision',f'{finance_status}; approved={av}; payout={payout}; remarks={reason}')
+                        st.success('Finance update saved.'); st.rerun()
         else:
             st.info('Manager view is read-only in this PoC.')
 
