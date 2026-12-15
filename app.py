@@ -40,6 +40,9 @@ def init_db():
         c.execute('''CREATE TABLE IF NOT EXISTS notifications (
           notification_id TEXT PRIMARY KEY, master_id TEXT, created_at TEXT, recipient TEXT,
           template TEXT, body TEXT, delivery_status TEXT, sent_by TEXT)''')
+        columns={row['name'] for row in c.execute('PRAGMA table_info(tickets)').fetchall()}
+        if 'agency_name' not in columns:
+            c.execute('ALTER TABLE tickets ADD COLUMN agency_name TEXT')
         n=c.execute('SELECT COUNT(*) n FROM tickets').fetchone()['n']
         if n==0: seed(c)
 
@@ -53,7 +56,7 @@ def seed(c):
     for i,r in enumerate(rows):
         (mid,aid,an,ae,bid,pax,route,bamt,rt,reason,req,status,so,fo,pr,na,fu,sup,approved,ded,ps,paid,pref,method,conf,src)=r
         created=(now-timedelta(days=2+i*3)).isoformat(timespec='seconds')
-        c.execute('''INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+        c.execute('''INSERT INTO tickets (master_id,created_at,original_request_at,channel,agent_id,agent_name,agent_email,booking_id,passenger,segment,route,booking_amount,refund_type,refund_reason,requested_amount,currency,status,support_owner,finance_owner,pending_reason,next_action,followup_date,finance_ack_at,supplier_status,approved_amount,deduction_amount,deduction_reason,payout_status,actual_paid,payout_reference,extraction_method,confidence,source_text,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
           (mid,created,created,'Email' if i%2==0 else 'WhatsApp',aid,an,ae,bid,pax,'SEG-1',route,bamt,rt,reason,req,'INR',status,so,fo,pr,na,fu,None,sup,approved,ded,None,ps,float(paid) if paid else None,pref,method,conf,src,created))
         c.execute('INSERT INTO interactions VALUES (?,?,?,?,?,?,?)',(str(uuid.uuid4()),mid,created,'Email','Inbound','Initial refund request',src))
 
@@ -61,27 +64,71 @@ def log(c, mid, actor, action, details):
     c.execute('INSERT INTO audit VALUES (?,?,?,?,?,?)',(str(uuid.uuid4()),mid,datetime.now().isoformat(timespec='seconds'),actor,action,details))
 
 def local_extract(text, channel):
+    """Conservative rule-based extraction. Never invent missing values."""
     def grab(pattern):
-        m=re.search(pattern,text,re.I|re.M); return m.group(1).strip(' .,:;') if m else None
-    booking=grab(r'(?:booking\s*(?:id|ref(?:erence)?)?|pnr)\s*[:#-]?\s*([A-Z0-9-]{5,})')
-    agent_id=grab(r'(?:travel\s*agent\s*id|agent\s*id)\s*[:#-]?\s*([A-Z0-9-]+)')
-    email=grab(r'([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})')
-    amount=grab(r'(?:refund\s*(?:amount)?|amount)\s*[:=]?\s*(?:INR|Rs\.?|₹)?\s*([0-9,]+(?:\.\d{1,2})?)')
-    route=grab(r'\b([A-Z]{3})\s*[-–]\s*([A-Z]{3})\b')
-    passenger=grab(r"(?:passenger|traveller|traveler)\s*(?:name)?\s*[:=]?\s*([A-Za-z][A-Za-z .'-]+)")
-    reason='Flight cancellation' if re.search(r'cancel|cancelled|cancellation',text,re.I) else ('Schedule change' if re.search(r'schedule|reschedule|time change',text,re.I) else ('Passenger cancellation' if re.search(r'passenger.*cancel',text,re.I) else 'Other / needs review'))
-    full='Partial' if re.search(r'partial|part refund',text,re.I) else 'Full'
-    booking_amount=grab(r'(?:booking\s*amount|total\s*booking\s*amount)\s*[:=]?\s*(?:INR|Rs\.?|₹)?\s*([0-9,]+(?:\.\d{1,2})?)')
+        m=re.search(pattern,text,re.I|re.M)
+        return m.group(1).strip(' \t\r\n.,:;') if m else None
+
+    booking=grab(r'\b(?:booking\s*(?:id|ref(?:erence)?)?|pnr)\s*(?:is\s+|[:#=-]\s*)?([A-Z0-9][A-Z0-9-]{3,})')
+    agent_id=grab(r'\b(?:travel\s*agent\s*id|agent\s*id)\s*(?:is\s+|[:#=-]\s*)?([A-Z]{1,6}-[A-Z0-9-]+|[A-Z0-9]{3,})\b')
+    email=grab(r'\b([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b')
+
+    agent_name=grab(r'\b(?:agent\s*name|contact\s*name|represented\s+by)\s*(?:is\s+|[:=-]\s*)?([A-Z][a-z]+(?:[ -][A-Z][a-z]+){1,3})(?=[,.;\n]|$)')
+    if not agent_name:
+        agent_name=grab(r'\b(?:Regards|Thanks|Thank you),?\s*\n\s*([A-Z][a-z]+(?:[ -][A-Z][a-z]+){1,3})(?=[,.;\n]|$)')
+    agency_name=grab(r'\b(?:travel\s*agency|agency|company)\s*(?:is\s+|[:=-]\s*)?([A-Z][A-Za-z0-9&.''-]*(?:\s+[A-Z][A-Za-z0-9&.''-]*){0,5})(?=[,.;\n]|$)')
+    if not agency_name:
+        agency_name=grab(r'\b(?:from|we are)\s+([A-Z][A-Za-z0-9&.''-]*(?:\s+[A-Z][A-Za-z0-9&.''-]*){0,5})\s+(?:travel agency|travel agents?)\b')
+
+    amount=grab(r'\b(?:requested\s+refund\s+amount|refund\s+amount|refund)\s*(?:is\s+|[:=]\s*)?(?:INR|Rs\.?|₹)?\s*([0-9][0-9,]*(?:\.\d{1,2})?)')
+    booking_amount=grab(r'\b(?:total\s+booking\s+amount|booking\s+amount)\s*(?:is\s+|[:=]\s*)?(?:INR|Rs\.?|₹)?\s*([0-9][0-9,]*(?:\.\d{1,2})?)')
+
+    route=None
+    airport=re.search(r'\b([A-Z]{3})\s*[-–]\s*([A-Z]{3})\b',text)
+    if airport:
+        route=f'{airport.group(1)}-{airport.group(2)}'
+    else:
+        city=re.search(r'\b(?:from\s+)?([A-Z][A-Za-z .''-]{1,35}?)\s+to\s+([A-Z][A-Za-z .''-]{1,35}?)(?=[.,;\n]|$)',text)
+        if city:
+            route=f'{city.group(1).strip()} to {city.group(2).strip()}'
+
+    passenger=grab(r'\b(?:passenger|traveller|traveler)\s*(?:full\s*)?(?:name|reference)\s*(?:is\s+|[:=]\s*)([A-Z][a-z]+(?:[ -][A-Z][a-z]+){1,3})(?=[,.;\n]|$)')
+    reason=None
+    if re.search(r'\b(cancel|cancelled|cancellation)\b',text,re.I):
+        reason='Flight cancellation'
+    elif re.search(r'\b(schedule change|reschedule|time change)\b',text,re.I):
+        reason='Schedule change'
+    refund_type='Partial' if re.search(r'\bpartial(?:\s+refund)?\b',text,re.I) else ('Full' if re.search(r'\bfull(?:\s+refund)?\b',text,re.I) else 'Not Specified')
+
     missing=[]
     if not booking: missing.append('Booking ID')
     if not agent_id: missing.append('Travel Agent ID')
     if not email: missing.append('Travel agent email')
     if not passenger: missing.append('Passenger name/reference')
     if not route: missing.append('Flight route/segment')
-    # Confidence is a heuristic signal, not calibrated model confidence.
-    extracted=sum(bool(x) for x in [booking,agent_id,email,passenger,route,amount,booking_amount])
-    confidence=round(0.45+0.075*extracted,2)
-    return {'booking_id':booking,'agent_id':agent_id,'agent_email':email,'passenger':passenger,'route':f'{route[0]}-{route[1]}' if route else None,'requested_amount':float(amount.replace(',','')) if amount else None,'booking_amount':float(booking_amount.replace(',','')) if booking_amount else None,'refund_reason':reason,'refund_type':full,'missing':missing,'confidence':confidence,'method':'Local rule-based extraction'}
+
+    extracted=sum(bool(x) for x in [booking,agent_id,agent_name,agency_name,email,passenger,route,amount,booking_amount])
+    confidence=round(0.45+0.055*extracted,2)
+    provenance={
+        'booking_id':'Extracted' if booking else 'Not provided',
+        'agent_id':'Extracted' if agent_id else 'Not provided',
+        'agent_name':'Extracted' if agent_name else 'Not provided',
+        'agency_name':'Extracted' if agency_name else 'Not provided',
+        'agent_email':'Extracted' if email else 'Not provided',
+        'passenger':'Extracted' if passenger else 'Not provided',
+        'route':'Extracted' if route else 'Not provided',
+        'booking_amount':'Extracted' if booking_amount else 'Not provided',
+        'requested_amount':'Extracted' if amount else 'Not provided',
+        'refund_reason':'Inferred from message' if reason else 'Not specified',
+        'refund_type':'Explicitly stated' if refund_type!='Not Specified' else 'Not specified'
+    }
+    return {'booking_id':booking,'agent_id':agent_id,'agent_name':agent_name,'agency_name':agency_name,
+            'agent_email':email,'passenger':passenger,'route':route,
+            'requested_amount':float(amount.replace(',','')) if amount else None,
+            'booking_amount':float(booking_amount.replace(',','')) if booking_amount else None,
+            'refund_reason':reason or 'Not specified','refund_type':refund_type,
+            'missing':missing,'provenance':provenance,'confidence':confidence,
+            'method':'Local rule-based extraction'}
 
 def ai_extract(text, channel):
     key=os.getenv('OPENAI_API_KEY')
@@ -89,12 +136,16 @@ def ai_extract(text, channel):
     try:
         from openai import OpenAI
         client=OpenAI(api_key=key)
-        prompt='Extract a travel refund request into JSON only. Never infer missing values. Keys: booking_id, agent_id, agent_email, passenger, route, requested_amount, booking_amount, refund_reason, refund_type. Amounts numeric or null. Use null for unknown. Text:\n'+text
+        prompt='Extract a travel refund request into JSON only. Never invent missing values. Return keys: booking_id, agent_id, agent_name, agency_name, agent_email, passenger, route, requested_amount, booking_amount, refund_reason, refund_type. Use null for unknown; refund_type must be Full, Partial, or Not Specified. route may be city names or airport codes. refund_reason may be inferred only from clear message context. Text:\n'+text
         resp=client.responses.create(model=os.getenv('OPENAI_MODEL','gpt-4.1-mini'),input=prompt)
         raw=resp.output_text
         data=json.loads(re.search(r'\{.*\}',raw,re.S).group(0))
+        keys=['booking_id','agent_id','agent_name','agency_name','agent_email','passenger','route','requested_amount','booking_amount','refund_reason','refund_type']
+        data={k:data.get(k) for k in keys}
+        if not data.get('refund_type'): data['refund_type']='Not Specified'
         required=['booking_id','agent_id','agent_email','passenger','route']
         missing=[x.replace('_',' ').title() for x in required if not data.get(x)]
+        data['provenance']={k:('Extracted' if data.get(k) else 'Not provided') for k in keys}
         data.update({'missing':missing,'confidence':0.85 if len(missing)<=1 else 0.65,'method':'LLM-assisted extraction (review required)'})
         return data
     except Exception as e:
@@ -139,7 +190,7 @@ if page=='Dashboard':
             st.dataframe(team[['master_id','finance_owner','supplier_status','approved_amount','deduction_amount','payout_status','actual_paid','payout_reference']],use_container_width=True,hide_index=True)
     elif role=='Finance':
         cols=st.columns(5)
-        for col,(label,val) in zip(cols,[('Awaiting Finance',len(df[df.status=='Submitted to Finance'])),('In Finance review',len(df[df.status=='Finance Review'])),('Pending supplier',len(df[df.status=='Pending Supplier'])),('Awaiting payout',len(df[df.status=='Approved – Awaiting Payout'])),('Failed / pending payout',len(df[df.payout_status=='Failed']))]): col.metric(label,val)
+        for col,(label,val) in zip(cols,[('Awaiting Finance',len(df[df.status=='Submitted to Finance'])),('In Finance review',len(df[df.status=='Finance Review'])),('Pending supplier',len(df[(df.status=='Pending Supplier') | (df.supplier_status=='Awaiting supplier')])),('Awaiting payout',len(df[df.status=='Approved – Awaiting Payout'])),('Failed / pending payout',len(df[df.payout_status=='Failed']))]): col.metric(label,val)
         st.warning('Finance owns refund decisions, approved amounts, deductions and payout records.')
         st.dataframe(df[['master_id','booking_id','agent_name','status','finance_owner','supplier_status','approved_amount','payout_status']],use_container_width=True,hide_index=True)
     else:
@@ -159,8 +210,9 @@ elif page=='New Request Intake':
     if 'extraction' in st.session_state:
         x=st.session_state['extraction']; st.markdown('#### Extraction results')
         st.caption(f"Method: {x.get('method')} • Heuristic confidence indicator: {x.get('confidence',0):.0%}. This is not a calibrated probability; verify all extracted fields.")
-        fields=['booking_id','agent_id','agent_email','passenger','route','booking_amount','requested_amount','refund_reason','refund_type']
-        labels=['Booking ID','Travel Agent ID','Agent email','Passenger','Route','Booking amount','Requested refund amount','Refund reason','Refund type']
+        st.caption('Extraction evidence: Extracted = found in the message; Inferred = interpreted from context; Not provided = not found.')
+        fields=['booking_id','agent_id','agent_name','agency_name','agent_email','passenger','route','booking_amount','requested_amount','refund_reason','refund_type']
+        labels=['Booking ID','Travel Agent ID','Agent name','Agency name','Agent email','Passenger','Route','Booking amount','Requested refund amount','Refund reason','Refund type']
         edited={}
         cols=st.columns(3)
         for i,(f,l) in enumerate(zip(fields,labels)):
@@ -170,6 +222,9 @@ elif page=='New Request Intake':
         missing=[labels[fields.index(f)] for f in ['booking_id','agent_id','agent_email','passenger','route'] if not edited.get(f,'').strip()]
         if missing: st.warning('Missing information: '+', '.join(missing)+'. Ticket can still be created as Pending Information.')
         else: st.success('Minimum intake fields are present. Support should still verify the booking and agent.')
+        if x.get('provenance'):
+            provenance_rows=[{'Field':labels[i],'Value':edited.get(fields[i],''),'Evidence':x['provenance'].get(fields[i],'Not provided')} for i in range(len(fields))]
+            st.dataframe(pd.DataFrame(provenance_rows),use_container_width=True,hide_index=True)
         current=all_tickets()
         possible=current[(current.booking_id.astype(str).str.upper()==edited['booking_id'].strip().upper()) & (current.agent_id.astype(str).str.upper()==edited['agent_id'].strip().upper())] if edited['booking_id'] and edited['agent_id'] else pd.DataFrame()
         if not possible.empty:
@@ -184,8 +239,8 @@ elif page=='New Request Intake':
             except ValueError: st.error('Amounts must be numeric.'); st.stop()
             with conn() as c:
                 now=datetime.now().isoformat(timespec='seconds')
-                c.execute('''INSERT INTO tickets (master_id,created_at,original_request_at,channel,agent_id,agent_name,agent_email,booking_id,passenger,route,booking_amount,refund_type,refund_reason,requested_amount,currency,status,support_owner,finance_owner,pending_reason,next_action,extraction_method,confidence,source_text,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                (mid,now,now,st.session_state['source_channel'],edited['agent_id'],edited['agent_email'].split('@')[0].replace('.',' ').title() if edited['agent_email'] else 'Unverified',edited['agent_email'],edited['booking_id'],edited['passenger'],edited['route'],ba,edited['refund_type'] or 'Full',edited['refund_reason'] or 'Other / needs review',ra,'INR',status,user,None,'Missing: '+', '.join(missing) if missing else None,'Support to verify booking and agent' if not missing else 'Contact agent for missing details',x.get('method'),x.get('confidence'),st.session_state['source_text'],now))
+                c.execute('''INSERT INTO tickets (master_id,created_at,original_request_at,channel,agent_id,agent_name,agency_name,agent_email,booking_id,passenger,route,booking_amount,refund_type,refund_reason,requested_amount,currency,status,support_owner,finance_owner,pending_reason,next_action,extraction_method,confidence,source_text,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (mid,now,now,st.session_state['source_channel'],edited['agent_id'],edited['agent_name'] or None,edited['agency_name'] or None,edited['agent_email'],edited['booking_id'],edited['passenger'],edited['route'],ba,edited['refund_type'] or 'Not Specified',edited['refund_reason'] or 'Not specified',ra,'INR',status,user,None,'Missing: '+', '.join(missing) if missing else None,'Support to verify booking and agent' if not missing else 'Contact agent for missing details',x.get('method'),x.get('confidence'),st.session_state['source_text'],now))
                 c.execute('INSERT INTO interactions VALUES (?,?,?,?,?,?,?)',(str(uuid.uuid4()),mid,now,st.session_state['source_channel'],'Inbound','Original refund request',st.session_state['source_text']))
                 log(c,mid,user,'Master ticket created',f'Status={status}; extraction={x.get("method")}')
             st.success(f'Master ticket {mid} created with status: {status}.')
