@@ -93,6 +93,7 @@ def local_extract(text, channel):
             route=f'{city.group(1).strip()} to {city.group(2).strip()}'
 
     passenger=grab(r'\b(?:passenger|traveller|traveler)\s*(?:full\s*)?(?:name|reference)\s*(?:is\s+|[:=]\s*)([A-Z][a-z]+(?:[ -][A-Z][a-z]+){1,3})(?=[,.;\n]|$)')
+    segment=grab(r'\b(?:flight\s*)?segment(?:\s*id)?\s*(?:is\s+|[:=]\s*)([A-Z0-9][A-Z0-9-]{1,})')
     reason=None
     if re.search(r'\b(cancel|cancelled|cancellation)\b',text,re.I):
         reason='Flight cancellation'
@@ -118,6 +119,7 @@ def local_extract(text, channel):
         'agency_name':'Extracted' if agency_name else 'Not provided',
         'agent_email':'Extracted' if email else 'Not provided',
         'passenger':'Extracted' if passenger else 'Not provided',
+        'segment':'Extracted' if segment else 'Not provided',
         'route':'Extracted' if route else 'Not provided',
         'booking_amount':'Extracted' if booking_amount else 'Not provided',
         'requested_amount':'Extracted' if amount else 'Not provided',
@@ -125,7 +127,7 @@ def local_extract(text, channel):
         'refund_type':'Explicitly stated' if refund_type!='Not Specified' else 'Not specified'
     }
     return {'booking_id':booking,'agent_id':agent_id,'agent_name':agent_name,'agency_name':agency_name,
-            'agent_email':email,'passenger':passenger,'route':route,
+            'agent_email':email,'passenger':passenger,'segment':segment,'route':route,
             'requested_amount':float(amount.replace(',','')) if amount else None,
             'booking_amount':float(booking_amount.replace(',','')) if booking_amount else None,
             'refund_reason':reason or 'Not specified','refund_type':refund_type,
@@ -138,11 +140,11 @@ def ai_extract(text, channel):
     try:
         from openai import OpenAI
         client=OpenAI(api_key=key)
-        prompt='Extract a travel refund request into JSON only. Never invent missing values. Return keys: booking_id, agent_id, agent_name, agency_name, agent_email, passenger, route, requested_amount, booking_amount, refund_reason, refund_type. Use null for unknown; refund_type must be Full, Partial, or Not Specified. route may be city names or airport codes. refund_reason may be inferred only from clear message context. Text:\n'+text
+        prompt='Extract a travel refund request into JSON only. Never invent missing values. Return keys: booking_id, agent_id, agent_name, agency_name, agent_email, passenger, segment, route, requested_amount, booking_amount, refund_reason, refund_type. Use null for unknown; refund_type must be Full, Partial, or Not Specified. route may be city names or airport codes. refund_reason may be inferred only from clear message context. Text:\n'+text
         resp=client.responses.create(model=os.getenv('OPENAI_MODEL','gpt-4.1-mini'),input=prompt)
         raw=resp.output_text
         data=json.loads(re.search(r'\{.*\}',raw,re.S).group(0))
-        keys=['booking_id','agent_id','agent_name','agency_name','agent_email','passenger','route','requested_amount','booking_amount','refund_reason','refund_type']
+        keys=['booking_id','agent_id','agent_name','agency_name','agent_email','passenger','segment','route','requested_amount','booking_amount','refund_reason','refund_type']
         data={k:data.get(k) for k in keys}
         explicit_partial=re.search(r'\bpartial\s+refund\b|\brefund\s+type\s*(?:is|[:=])\s*partial\b',text,re.I)
         explicit_full=re.search(r'\bfull\s+refund\b|\brefund\s+type\s*(?:is|[:=])\s*full\b',text,re.I)
@@ -162,8 +164,64 @@ def all_tickets():
 
 def money(v): return '—' if pd.isna(v) or v is None else f'₹{float(v):,.2f}'
 
+def display_value(v, fallback='Not provided'):
+    return fallback if v is None or pd.isna(v) or not str(v).strip() or str(v).strip().lower() in {'nan','none'} else str(v)
+
+def is_blank_value(v):
+    return v is None or pd.isna(v) or not str(v).strip() or str(v).strip().lower() in {'nan','none'}
+
+def backfill_verified_followup_fields():
+    """Idempotently fill blank non-Finance fields from already verified linked interactions."""
+    with conn() as c:
+        linked=c.execute("""
+            SELECT i.interaction_id,i.master_id,i.channel,i.source_text
+            FROM interactions i
+            WHERE EXISTS (
+                SELECT 1 FROM audit a
+                WHERE a.master_id=i.master_id
+                  AND a.action='Follow-up interaction linked'
+                  AND a.details LIKE '%' || i.interaction_id || '%'
+            )
+            ORDER BY i.created_at
+        """).fetchall()
+        for interaction in linked:
+            if not interaction['source_text']:
+                continue
+            extracted=local_extract(interaction['source_text'],interaction['channel'])
+            candidates={
+                'agent_name':extracted.get('agent_name'),
+                'agency_name':extracted.get('agency_name'),
+                'agent_email':extracted.get('agent_email'),
+                'passenger':extracted.get('passenger'),
+                'segment':extracted.get('segment'),
+                'route':extracted.get('route'),
+                'refund_type':extracted.get('refund_type'),
+                'refund_reason':extracted.get('refund_reason'),
+                'booking_amount':extracted.get('booking_amount'),
+                'requested_amount':extracted.get('requested_amount')
+            }
+            master=c.execute('SELECT * FROM tickets WHERE master_id=?',(interaction['master_id'],)).fetchone()
+            if master is None:
+                continue
+            updates=[]
+            values=[]
+            filled=[]
+            for field_name,new_value in candidates.items():
+                if new_value is None or not str(new_value).strip() or str(new_value).strip().casefold() in {'not specified','not provided','none','nan'}:
+                    continue
+                if is_blank_value(master[field_name]):
+                    updates.append(f'{field_name}=?')
+                    values.append(new_value)
+                    filled.append(field_name)
+            if updates:
+                values.extend([datetime.now().isoformat(timespec='seconds'),interaction['master_id']])
+                c.execute(f"UPDATE tickets SET {', '.join(updates)},updated_at=? WHERE master_id=?",values)
+                log(c,interaction['master_id'],'System','Master ticket backfilled from verified follow-up',
+                    f'Interaction ID={interaction["interaction_id"]}; blank fields populated: '+', '.join(filled))
+
 st.set_page_config(page_title='BharatTrip Refund Operations PoC',page_icon='✈️',layout='wide')
 init_db()
+backfill_verified_followup_fields()
 st.title('✈️ BharatTrip | AI Refund Operations PoC')
 st.caption('Functional proof of concept • Synthetic demo data • Notifications are simulated')
 with st.sidebar:
@@ -230,8 +288,8 @@ elif page=='New Request Intake':
         x=st.session_state['extraction']; st.markdown('#### Extraction results')
         st.caption(f"Method: {x.get('method')} • Heuristic confidence indicator: {x.get('confidence',0):.0%}. This is not a calibrated probability; verify all extracted fields.")
         st.caption('Extraction evidence: Extracted = found in the message; Inferred = interpreted from context; Not provided = not found.')
-        fields=['booking_id','agent_id','agent_name','agency_name','agent_email','passenger','route','booking_amount','requested_amount','refund_reason','refund_type']
-        labels=['Booking ID','Travel Agent ID','Agent name','Agency name','Agent email','Passenger','Route','Booking amount','Requested refund amount','Refund reason','Refund type']
+        fields=['booking_id','agent_id','agent_name','agency_name','agent_email','passenger','segment','route','booking_amount','requested_amount','refund_reason','refund_type']
+        labels=['Booking ID','Travel Agent ID','Agent name','Agency name','Agent email','Passenger','Flight segment','Route','Booking amount','Requested refund amount','Refund reason','Refund type']
         edited={}
         cols=st.columns(3)
         for i,(f,l) in enumerate(zip(fields,labels)):
@@ -259,8 +317,8 @@ elif page=='New Request Intake':
                 return
             with conn() as c:
                 now=datetime.now().isoformat(timespec='seconds')
-                c.execute('''INSERT INTO tickets (master_id,created_at,original_request_at,channel,agent_id,agent_name,agency_name,agent_email,booking_id,passenger,route,booking_amount,refund_type,refund_reason,requested_amount,currency,status,support_owner,finance_owner,pending_reason,next_action,extraction_method,confidence,source_text,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                (mid,now,now,st.session_state['source_channel'],edited['agent_id'],edited['agent_name'] or None,edited['agency_name'] or None,edited['agent_email'],edited['booking_id'],edited['passenger'],edited['route'],ba,edited['refund_type'] or 'Not Specified',edited['refund_reason'] or 'Not specified',ra,'INR',status,user,None,'Missing: '+', '.join(missing) if missing else None,'Support to verify booking and agent' if not missing else 'Contact agent for missing details',x.get('method'),x.get('confidence'),st.session_state['source_text'],now))
+                c.execute('''INSERT INTO tickets (master_id,created_at,original_request_at,channel,agent_id,agent_name,agency_name,agent_email,booking_id,passenger,segment,route,booking_amount,refund_type,refund_reason,requested_amount,currency,status,support_owner,finance_owner,pending_reason,next_action,extraction_method,confidence,source_text,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (mid,now,now,st.session_state['source_channel'],edited['agent_id'],edited['agent_name'] or None,edited['agency_name'] or None,edited['agent_email'],edited['booking_id'],edited['passenger'],edited['segment'],edited['route'],ba,edited['refund_type'] or 'Not Specified',edited['refund_reason'] or 'Not specified',ra,'INR',status,user,None,'Missing: '+', '.join(missing) if missing else None,'Support to verify booking and agent' if not missing else 'Contact agent for missing details',x.get('method'),x.get('confidence'),st.session_state['source_text'],now))
                 child_id='RT-'+datetime.now().strftime('%Y%m%d')+'-'+uuid.uuid4().hex[:6].upper()
                 summary='Original refund request' if not separate_claim else 'New refund claim; separate ticket created after duplicate verification'
                 c.execute('INSERT INTO interactions VALUES (?,?,?,?,?,?,?)',(child_id,mid,now,st.session_state['source_channel'],'Inbound',summary,st.session_state['source_text']))
@@ -299,7 +357,7 @@ elif page=='New Request Intake':
                 child_id='RT-'+datetime.now().strftime('%Y%m%d')+'-'+uuid.uuid4().hex[:6].upper()
                 now=datetime.now().isoformat(timespec='seconds')
                 with conn() as c:
-                    fresh=c.execute('SELECT status,support_owner FROM tickets WHERE master_id=?',(selected_master,)).fetchone()
+                    fresh=c.execute('SELECT * FROM tickets WHERE master_id=?',(selected_master,)).fetchone()
                     if fresh is None:
                         st.error('The selected master ticket could not be found. Refresh and check the register.')
                         st.stop()
@@ -308,15 +366,59 @@ elif page=='New Request Intake':
                         st.stop()
                     previous_status=fresh['status']
                     next_status='Reopened – Reconsideration' if previous_status in ['Closed','Rejected'] else previous_status
+
+                    # Enrich only blank master-ticket fields from this verified follow-up.
+                    # Never overwrite existing values or Finance-owned decisions.
+                    enrichment_candidates={
+                        'agent_name':edited.get('agent_name'),
+                        'agency_name':edited.get('agency_name'),
+                        'agent_email':edited.get('agent_email'),
+                        'passenger':edited.get('passenger'),
+                        'segment':edited.get('segment'),
+                        'route':edited.get('route'),
+                        'refund_type':edited.get('refund_type'),
+                        'refund_reason':edited.get('refund_reason'),
+                    }
+                    for amount_field in ['booking_amount','requested_amount']:
+                        raw_value=edited.get(amount_field,'').strip()
+                        if raw_value:
+                            try:
+                                enrichment_candidates[amount_field]=float(raw_value.replace(',',''))
+                            except ValueError:
+                                st.error(f'{amount_field.replace("_"," ").title()} must be numeric before linking.')
+                                st.stop()
+                    enriched_fields=[]
+                    conflicting_fields=[]
+                    assignments=[]
+                    parameters=[]
+                    for field_name,new_value in enrichment_candidates.items():
+                        if new_value is None or not str(new_value).strip() or str(new_value).strip().casefold() in {'not specified','not provided','none','nan'}:
+                            continue
+                        old_value=fresh[field_name]
+                        if is_blank_value(old_value):
+                            assignments.append(f'{field_name}=?')
+                            parameters.append(new_value)
+                            enriched_fields.append(field_name)
+                        elif str(old_value).strip().casefold()!=str(new_value).strip().casefold():
+                            conflicting_fields.append(field_name)
                     if next_status!=previous_status:
-                        # Preserve original request time, Finance fields and prior decision notes.
-                        c.execute('UPDATE tickets SET status=?,updated_at=? WHERE master_id=?',(next_status,now,selected_master))
-                    else:
-                        c.execute('UPDATE tickets SET updated_at=? WHERE master_id=?',(now,selected_master))
+                        assignments.append('status=?')
+                        parameters.append(next_status)
+                    assignments.append('updated_at=?')
+                    parameters.append(now)
+                    parameters.append(selected_master)
+                    c.execute(f"UPDATE tickets SET {', '.join(assignments)} WHERE master_id=?",parameters)
+
                     summary='Follow-up linked; same passenger, segment and refund claim verified'
                     c.execute('INSERT INTO interactions VALUES (?,?,?,?,?,?,?)',(child_id,selected_master,now,st.session_state['source_channel'],'Inbound',summary,st.session_state['source_text']))
                     log(c,selected_master,user,'Follow-up interaction linked',
                         f'Child Interaction ID={child_id}; channel={st.session_state["source_channel"]}; previous status={previous_status}; current status={next_status}; verification notes={verification_notes}; original request date preserved')
+                    if enriched_fields:
+                        log(c,selected_master,user,'Master ticket enriched from verified follow-up',
+                            'Previously blank fields populated: '+', '.join(enriched_fields))
+                    if conflicting_fields:
+                        log(c,selected_master,user,'Follow-up field differences flagged',
+                            'Existing master-ticket values were not overwritten for: '+', '.join(conflicting_fields))
                 st.session_state['intake_action_message']=f'Follow-up {child_id} linked to {selected_master}. Master status: {next_status}. Original request date preserved.'
                 st.session_state.pop('extraction',None)
                 st.rerun()
@@ -344,9 +446,9 @@ elif page=='Master Ticket Register':
         row=view[view.master_id==chosen].iloc[0]
         st.markdown(f'### {chosen} — {row.status}')
         a,b,c=st.columns(3)
-        a.write('**Agent / Agency**'); a.write(f"{row.agent_name or 'Name not provided'} ({row.agent_id})"); a.write(f"Agency: {row.agency_name or 'Not provided'}"); a.write(str(row.agent_email))
-        b.write('**Booking**'); b.write(str(row.booking_id)); b.write(str(row.passenger)); b.write(str(row.route))
-        c.write('**Request**'); c.write(str(row.channel)); c.write(str(row.refund_reason)); c.write(money(row.requested_amount))
+        a.write('**Agent / Agency**'); a.write(f"{display_value(row.agent_name)} ({display_value(row.agent_id)})"); a.write(f"Agency: {display_value(row.agency_name)}"); a.write(display_value(row.agent_email))
+        b.write('**Booking**'); b.write(display_value(row.booking_id)); b.write(display_value(row.passenger)); b.write(display_value(row.route)); b.write(f"Segment: {display_value(row.segment)}")
+        c.write('**Request**'); c.write(display_value(row.channel)); c.write(display_value(row.refund_reason)); c.write(money(row.requested_amount)); c.write(f"Refund type: {display_value(row.refund_type)}")
         st.markdown('#### Finance processing (read-only to Support)')
         st.json({'Finance owner':row.finance_owner,'Supplier status':row.supplier_status,'Approved amount':None if pd.isna(row.approved_amount) else row.approved_amount,'Deduction':None if pd.isna(row.deduction_amount) else row.deduction_amount,'Payout status':row.payout_status,'Actual paid':None if pd.isna(row.actual_paid) else row.actual_paid,'Payout reference':row.payout_reference})
         with conn() as c:
@@ -363,20 +465,23 @@ elif page=='Master Ticket Register':
         with t2: st.dataframe(audits,use_container_width=True,hide_index=True)
         st.divider(); st.markdown('#### Authorized actions')
         if role=='Support' and row.support_owner==user:
-            with st.form('support_update'):
-                support_status_options=[s for s in STATUSES if s in ['Verification Required','Pending Information','Ready for Finance','Submitted to Finance','Pending Information – Finance','Closed','Reopened – Reconsideration']]
-                support_status_index=support_status_options.index(row.status) if row.status in support_status_options else 0
-                new_status=st.selectbox('Support status',support_status_options,index=support_status_index)
-                pending=st.text_input('Pending reason',value='' if pd.isna(row.pending_reason) else str(row.pending_reason))
-                next_action=st.text_input('Next action',value='' if pd.isna(row.next_action) else str(row.next_action))
-                if st.form_submit_button('Save Support update'):
-                    if new_status=='Closed' and row.status not in ['Refund Processed','Rejected']:
-                        st.error('Closure blocked: Finance outcome must be recorded before Support closes the master ticket.')
-                    else:
-                        with conn() as c:
-                            c.execute('UPDATE tickets SET status=?,pending_reason=?,next_action=?,updated_at=? WHERE master_id=?',(new_status,pending,next_action,datetime.now().isoformat(timespec='seconds'),chosen))
-                            log(c,chosen,user,'Support update',f'{new_status}; {pending}; {next_action}')
-                        st.success('Support update saved.'); st.rerun()
+            support_status_options=[s for s in STATUSES if s in ['Verification Required','Pending Information','Ready for Finance','Submitted to Finance','Pending Information – Finance','Closed','Reopened – Reconsideration']]
+            if row.status not in support_status_options:
+                st.info(f'This ticket is currently in the Finance-owned status "{row.status}". Support can view the Finance workflow but cannot change its status here.')
+            else:
+                with st.form('support_update'):
+                    support_status_index=support_status_options.index(row.status)
+                    new_status=st.selectbox('Support status',support_status_options,index=support_status_index)
+                    pending=st.text_input('Pending reason',value='' if pd.isna(row.pending_reason) else str(row.pending_reason))
+                    next_action=st.text_input('Next action',value='' if pd.isna(row.next_action) else str(row.next_action))
+                    if st.form_submit_button('Save Support update'):
+                        if new_status=='Closed' and row.status not in ['Refund Processed','Rejected']:
+                            st.error('Closure blocked: Finance outcome must be recorded before Support closes the master ticket.')
+                        else:
+                            with conn() as c:
+                                c.execute('UPDATE tickets SET status=?,pending_reason=?,next_action=?,updated_at=? WHERE master_id=?',(new_status,pending,next_action,datetime.now().isoformat(timespec='seconds'),chosen))
+                                log(c,chosen,user,'Support update',f'{new_status}; {pending}; {next_action}')
+                            st.success('Support update saved.'); st.rerun()
         elif role=='Finance':
             with st.form('finance_update'):
                 finance_status=st.selectbox('Finance status',['Finance Review','Pending Supplier','Pending Approval','Pending Information – Finance','Refund Approved','Approved – Awaiting Payout','Refund Processed','Rejected'])
