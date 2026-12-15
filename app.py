@@ -209,10 +209,17 @@ if page=='Dashboard':
 elif page=='New Request Intake':
     st.subheader('AI-assisted refund request intake')
     st.write('Paste an incoming email or WhatsApp message. The prototype extracts available details, flags missing information and checks for possible duplicates.')
+    if st.session_state.get('intake_action_message'):
+        st.success(st.session_state.pop('intake_action_message'))
     channel=st.selectbox('Source channel',['Email','WhatsApp','Phone','Portal'])
     source=st.text_area('Incoming message',height=180,placeholder='Example: Please process a refund for Booking ID BK-12345. Travel Agent ID TA-101. Passenger: Ananya Rao. Route DEL-DXB. Refund amount INR 12500. Contact: agent@example.com. Flight cancelled.')
     if st.button('Extract details and check duplicates',type='primary',disabled=not source.strip()):
-        result=ai_extract(source,channel); st.session_state['extraction']=result; st.session_state['source_text']=source; st.session_state['source_channel']=channel
+        result=ai_extract(source,channel)
+        st.session_state['extraction']=result
+        st.session_state['source_text']=source
+        st.session_state['source_channel']=channel
+        for key in ['duplicate_candidate','duplicate_verification_outcome','duplicate_verification_notes']:
+            st.session_state.pop(key,None)
     if 'extraction' in st.session_state:
         x=st.session_state['extraction']; st.markdown('#### Extraction results')
         st.caption(f"Method: {x.get('method')} • Heuristic confidence indicator: {x.get('confidence',0):.0%}. This is not a calibrated probability; verify all extracted fields.")
@@ -231,26 +238,90 @@ elif page=='New Request Intake':
         if x.get('provenance'):
             provenance_rows=[{'Field':labels[i],'Value':edited.get(fields[i],''),'Evidence':x['provenance'].get(fields[i],'Not provided')} for i in range(len(fields))]
             st.dataframe(pd.DataFrame(provenance_rows),use_container_width=True,hide_index=True)
+
         current=all_tickets()
         possible=current[(current.booking_id.astype(str).str.upper()==edited['booking_id'].strip().upper()) & (current.agent_id.astype(str).str.upper()==edited['agent_id'].strip().upper())] if edited['booking_id'] and edited['agent_id'] else pd.DataFrame()
-        if not possible.empty:
-            st.warning('Potential duplicate detected. Same agent and booking already exist. Verify passenger/segment and claim before linking; do not auto-merge.')
-            st.dataframe(possible[['master_id','passenger','segment','status','created_at']],use_container_width=True,hide_index=True)
-        if st.button('Create master ticket',type='primary'):
+
+        def create_new_master_ticket(separate_claim=False, verification_notes=None):
             mid='MRT-'+str(int(datetime.now().timestamp()))[-7:]
             status='Pending Information' if missing else 'Verification Required'
             try:
                 ba=float(edited['booking_amount']) if edited['booking_amount'].strip() else None
                 ra=float(edited['requested_amount']) if edited['requested_amount'].strip() else None
-            except ValueError: st.error('Amounts must be numeric.'); st.stop()
+            except ValueError:
+                st.error('Amounts must be numeric.')
+                return
             with conn() as c:
                 now=datetime.now().isoformat(timespec='seconds')
                 c.execute('''INSERT INTO tickets (master_id,created_at,original_request_at,channel,agent_id,agent_name,agency_name,agent_email,booking_id,passenger,route,booking_amount,refund_type,refund_reason,requested_amount,currency,status,support_owner,finance_owner,pending_reason,next_action,extraction_method,confidence,source_text,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                 (mid,now,now,st.session_state['source_channel'],edited['agent_id'],edited['agent_name'] or None,edited['agency_name'] or None,edited['agent_email'],edited['booking_id'],edited['passenger'],edited['route'],ba,edited['refund_type'] or 'Not Specified',edited['refund_reason'] or 'Not specified',ra,'INR',status,user,None,'Missing: '+', '.join(missing) if missing else None,'Support to verify booking and agent' if not missing else 'Contact agent for missing details',x.get('method'),x.get('confidence'),st.session_state['source_text'],now))
-                c.execute('INSERT INTO interactions VALUES (?,?,?,?,?,?,?)',(str(uuid.uuid4()),mid,now,st.session_state['source_channel'],'Inbound','Original refund request',st.session_state['source_text']))
-                log(c,mid,user,'Master ticket created',f'Status={status}; extraction={x.get("method")}')
-            st.success(f'Master ticket {mid} created with status: {status}.')
+                child_id='RT-'+datetime.now().strftime('%Y%m%d')+'-'+uuid.uuid4().hex[:6].upper()
+                summary='Original refund request' if not separate_claim else 'New refund claim; separate ticket created after duplicate verification'
+                c.execute('INSERT INTO interactions VALUES (?,?,?,?,?,?,?)',(child_id,mid,now,st.session_state['source_channel'],'Inbound',summary,st.session_state['source_text']))
+                details=f'Status={status}; extraction={x.get("method")}'
+                if separate_claim:
+                    details+=f'; separate claim verified against candidate(s) {", ".join(possible.master_id.astype(str).tolist())}; verification notes={verification_notes}'
+                log(c,mid,user,'Master ticket created',details)
+            st.session_state['intake_action_message']=f'Master ticket {mid} created with status: {status}.'
             st.session_state.pop('extraction',None)
+            st.rerun()
+
+        if not possible.empty:
+            st.warning('Potential duplicate detected. The match is based on the same Travel Agent ID and Booking ID only. This does not prove the passenger, segment or refund claim is the same. Verify those details before deciding.')
+            st.dataframe(possible[['master_id','passenger','segment','status','created_at']],use_container_width=True,hide_index=True)
+            st.markdown('#### Resolve potential duplicate')
+            candidate_ids=possible.master_id.astype(str).tolist()
+            selected_master=st.selectbox('Existing master ticket to review',candidate_ids,key='duplicate_candidate')
+            verification_outcome=st.radio(
+                'Support verification outcome',
+                ['Not verified yet','Same passenger, segment and refund claim','Different passenger, segment or refund claim'],
+                key='duplicate_verification_outcome'
+            )
+            verification_notes=st.text_area(
+                'Verification notes (record what was checked in the booking record)',
+                key='duplicate_verification_notes',
+                placeholder='Example: Checked booking record; same passenger reference, same flight segment and same cancellation/refund claim.'
+            )
+            st.caption('Linking adds a child interaction to the selected master ticket. It does not create another Finance processing record or reset the original request date.')
+            target=possible[possible.master_id.astype(str)==selected_master].iloc[0]
+            if target.status in ['Closed','Rejected']:
+                st.info('This master ticket is closed or rejected. A verified same-claim follow-up will reopen it as Reopened – Reconsideration, preserving the previous decision in audit history.')
+            can_link=(verification_outcome=='Same passenger, segment and refund claim' and bool(verification_notes.strip()) and role=='Support' and str(target.support_owner)==str(user))
+            if role=='Support' and str(target.support_owner)!=str(user):
+                st.warning('Only the assigned Support owner can link a follow-up to this ticket in the current demo permissions.')
+            if st.button('Link as follow-up to existing ticket',type='primary',disabled=not can_link):
+                child_id='RT-'+datetime.now().strftime('%Y%m%d')+'-'+uuid.uuid4().hex[:6].upper()
+                now=datetime.now().isoformat(timespec='seconds')
+                with conn() as c:
+                    fresh=c.execute('SELECT status,support_owner FROM tickets WHERE master_id=?',(selected_master,)).fetchone()
+                    if fresh is None:
+                        st.error('The selected master ticket could not be found. Refresh and check the register.')
+                        st.stop()
+                    if role=='Support' and fresh['support_owner']!=user:
+                        st.error('The selected ticket is no longer assigned to you. Ask the current owner to verify and link this follow-up.')
+                        st.stop()
+                    previous_status=fresh['status']
+                    next_status='Reopened – Reconsideration' if previous_status in ['Closed','Rejected'] else previous_status
+                    if next_status!=previous_status:
+                        # Preserve original request time, Finance fields and prior decision notes.
+                        c.execute('UPDATE tickets SET status=?,updated_at=? WHERE master_id=?',(next_status,now,selected_master))
+                    else:
+                        c.execute('UPDATE tickets SET updated_at=? WHERE master_id=?',(now,selected_master))
+                    summary='Follow-up linked; same passenger, segment and refund claim verified'
+                    c.execute('INSERT INTO interactions VALUES (?,?,?,?,?,?,?)',(child_id,selected_master,now,st.session_state['source_channel'],'Inbound',summary,st.session_state['source_text']))
+                    log(c,selected_master,user,'Follow-up interaction linked',
+                        f'Child Interaction ID={child_id}; channel={st.session_state["source_channel"]}; previous status={previous_status}; current status={next_status}; verification notes={verification_notes}; original request date preserved')
+                st.session_state['intake_action_message']=f'Follow-up {child_id} linked to {selected_master}. Master status: {next_status}. Original request date preserved.'
+                st.session_state.pop('extraction',None)
+                st.rerun()
+
+            can_create_separate=(verification_outcome=='Different passenger, segment or refund claim' and bool(verification_notes.strip()) and role=='Support')
+            if st.button('Create separate master ticket',disabled=not can_create_separate):
+                create_new_master_ticket(separate_claim=True,verification_notes=verification_notes)
+        else:
+            if st.button('Create master ticket',type='primary'):
+                create_new_master_ticket()
+
 
 elif page=='Master Ticket Register':
     st.subheader('Master ticket register')
@@ -273,11 +344,11 @@ elif page=='Master Ticket Register':
         st.markdown('#### Finance processing (read-only to Support)')
         st.json({'Finance owner':row.finance_owner,'Supplier status':row.supplier_status,'Approved amount':None if pd.isna(row.approved_amount) else row.approved_amount,'Deduction':None if pd.isna(row.deduction_amount) else row.deduction_amount,'Payout status':row.payout_status,'Actual paid':None if pd.isna(row.actual_paid) else row.actual_paid,'Payout reference':row.payout_reference})
         with conn() as c:
-            interactions=pd.read_sql_query('SELECT created_at,channel,direction,summary,source_text FROM interactions WHERE master_id=? ORDER BY created_at DESC',c,params=(chosen,))
+            interactions=pd.read_sql_query('SELECT interaction_id,created_at,channel,direction,summary,source_text FROM interactions WHERE master_id=? ORDER BY created_at DESC',c,params=(chosen,))
             audits=pd.read_sql_query('SELECT created_at,actor,action,details FROM audit WHERE master_id=? ORDER BY created_at DESC',c,params=(chosen,))
         t1,t2=st.tabs(['Interactions','Audit history'])
         with t1:
-            st.dataframe(interactions[['created_at','channel','direction','summary']],use_container_width=True,hide_index=True)
+            st.dataframe(interactions[['interaction_id','created_at','channel','direction','summary']],use_container_width=True,hide_index=True)
             st.markdown('#### Original message and interaction content')
             for _, interaction in interactions.iterrows():
                 title=f"{interaction['created_at']} • {interaction['channel']} • {interaction['summary']}"
