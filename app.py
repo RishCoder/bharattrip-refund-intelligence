@@ -307,7 +307,7 @@ elif page=='New Request Intake':
                 child_id='RT-'+datetime.now().strftime('%Y%m%d')+'-'+uuid.uuid4().hex[:6].upper()
                 now=datetime.now().isoformat(timespec='seconds')
                 with conn() as c:
-                    fresh=c.execute('SELECT status,support_owner FROM tickets WHERE master_id=?',(selected_master,)).fetchone()
+                    fresh=c.execute('SELECT * FROM tickets WHERE master_id=?',(selected_master,)).fetchone()
                     if fresh is None:
                         st.error('The selected master ticket could not be found. Refresh and check the register.')
                         st.stop()
