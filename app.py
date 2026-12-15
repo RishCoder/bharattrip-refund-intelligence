@@ -170,8 +170,58 @@ def display_value(v, fallback='Not provided'):
 def is_blank_value(v):
     return v is None or pd.isna(v) or not str(v).strip() or str(v).strip().lower() in {'nan','none'}
 
+def backfill_verified_followup_fields():
+    """Idempotently fill blank non-Finance fields from already verified linked interactions."""
+    with conn() as c:
+        linked=c.execute("""
+            SELECT i.interaction_id,i.master_id,i.channel,i.source_text
+            FROM interactions i
+            WHERE EXISTS (
+                SELECT 1 FROM audit a
+                WHERE a.master_id=i.master_id
+                  AND a.action='Follow-up interaction linked'
+                  AND a.details LIKE '%' || i.interaction_id || '%'
+            )
+            ORDER BY i.created_at
+        """).fetchall()
+        for interaction in linked:
+            if not interaction['source_text']:
+                continue
+            extracted=local_extract(interaction['source_text'],interaction['channel'])
+            candidates={
+                'agent_name':extracted.get('agent_name'),
+                'agency_name':extracted.get('agency_name'),
+                'agent_email':extracted.get('agent_email'),
+                'passenger':extracted.get('passenger'),
+                'segment':extracted.get('segment'),
+                'route':extracted.get('route'),
+                'refund_type':extracted.get('refund_type'),
+                'refund_reason':extracted.get('refund_reason'),
+                'booking_amount':extracted.get('booking_amount'),
+                'requested_amount':extracted.get('requested_amount')
+            }
+            master=c.execute('SELECT * FROM tickets WHERE master_id=?',(interaction['master_id'],)).fetchone()
+            if master is None:
+                continue
+            updates=[]
+            values=[]
+            filled=[]
+            for field_name,new_value in candidates.items():
+                if new_value is None or not str(new_value).strip() or str(new_value).strip().casefold() in {'not specified','not provided','none','nan'}:
+                    continue
+                if is_blank_value(master[field_name]):
+                    updates.append(f'{field_name}=?')
+                    values.append(new_value)
+                    filled.append(field_name)
+            if updates:
+                values.extend([datetime.now().isoformat(timespec='seconds'),interaction['master_id']])
+                c.execute(f"UPDATE tickets SET {', '.join(updates)},updated_at=? WHERE master_id=?",values)
+                log(c,interaction['master_id'],'System','Master ticket backfilled from verified follow-up',
+                    f'Interaction ID={interaction["interaction_id"]}; blank fields populated: '+', '.join(filled))
+
 st.set_page_config(page_title='BharatTrip Refund Operations PoC',page_icon='✈️',layout='wide')
 init_db()
+backfill_verified_followup_fields()
 st.title('✈️ BharatTrip | AI Refund Operations PoC')
 st.caption('Functional proof of concept • Synthetic demo data • Notifications are simulated')
 with st.sidebar:
