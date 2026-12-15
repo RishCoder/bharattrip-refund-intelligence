@@ -342,7 +342,7 @@ elif page=='New Request Intake':
                     assignments=[]
                     parameters=[]
                     for field_name,new_value in enrichment_candidates.items():
-                        if new_value is None or not str(new_value).strip():
+                        if new_value is None or not str(new_value).strip() or str(new_value).strip().casefold() in {'not specified','not provided','none','nan'}:
                             continue
                         old_value=fresh[field_name]
                         if is_blank_value(old_value):
