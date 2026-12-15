@@ -1,0 +1,299 @@
+import os, re, json, sqlite3, uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+import streamlit as st
+import pandas as pd
+
+APP_DIR = Path(__file__).parent
+DB_PATH = APP_DIR / 'bharattrip_demo.db'
+STATUSES = ['New – AI Captured','Verification Required','Pending Information','Ready for Finance','Submitted to Finance','Finance Review','Pending Supplier','Pending Approval','Pending Information – Finance','Refund Approved','Approved – Awaiting Payout','Refund Processed','Rejected','Closed','Reopened – Reconsideration']
+CHANNELS = ['Email','WhatsApp','Phone','Portal']
+TEMPLATES = {
+ 'Information required': 'Hello {agent}, we have received your refund request for booking {booking}. To proceed, please share: {missing}. Your reference is {ticket}.',
+ 'Request received': 'Hello {agent}, we have received your refund request for booking {booking}. Your reference is {ticket}. We will share updates as the request progresses.',
+ 'Submitted to Finance': 'Hello {agent}, your refund request {ticket} for booking {booking} has been submitted to our Finance team for review.',
+ 'Refund processed': 'Hello {agent}, the refund for booking {booking} has been processed. Reference: {ticket}. Please allow your bank/payment provider time to reflect the credit.',
+ 'Additional review': 'Hello {agent}, we are reviewing the additional information for booking {booking}. Your reference is {ticket}. We will update you when the review is complete.'
+}
+
+def conn():
+    c=sqlite3.connect(DB_PATH, check_same_thread=False)
+    c.row_factory=sqlite3.Row
+    return c
+
+def init_db():
+    with conn() as c:
+        c.execute('''CREATE TABLE IF NOT EXISTS tickets (
+          master_id TEXT PRIMARY KEY, created_at TEXT, original_request_at TEXT, channel TEXT,
+          agent_id TEXT, agent_name TEXT, agent_email TEXT, booking_id TEXT, passenger TEXT,
+          segment TEXT, route TEXT, booking_amount REAL, refund_type TEXT, refund_reason TEXT,
+          requested_amount REAL, currency TEXT, status TEXT, support_owner TEXT, finance_owner TEXT,
+          pending_reason TEXT, next_action TEXT, followup_date TEXT, finance_ack_at TEXT,
+          supplier_status TEXT, approved_amount REAL, deduction_amount REAL, deduction_reason TEXT,
+          payout_status TEXT, actual_paid REAL, payout_reference TEXT, extraction_method TEXT,
+          confidence REAL, source_text TEXT, updated_at TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS interactions (
+          interaction_id TEXT PRIMARY KEY, master_id TEXT, created_at TEXT, channel TEXT,
+          direction TEXT, summary TEXT, source_text TEXT, FOREIGN KEY(master_id) REFERENCES tickets(master_id))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS audit (
+          audit_id TEXT PRIMARY KEY, master_id TEXT, created_at TEXT, actor TEXT, action TEXT, details TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS notifications (
+          notification_id TEXT PRIMARY KEY, master_id TEXT, created_at TEXT, recipient TEXT,
+          template TEXT, body TEXT, delivery_status TEXT, sent_by TEXT)''')
+        n=c.execute('SELECT COUNT(*) n FROM tickets').fetchone()['n']
+        if n==0: seed(c)
+
+def seed(c):
+    now=datetime.now()
+    rows=[
+      ('MRT-10001','TA-204','Aarav Mehta','ops@peakjourneys.example','BK-DEL-8201','Riya Sharma','DEL-DXB',42500,'Full','Flight cancellation',42500,'Pending Information','Support – Priya','Finance – Rahul','Passenger name confirmation required','Contact agent for passenger confirmation',None,'Not started',None,None,'Not initiated',None,None,'Rule-based',0.94,'Demo seed record'),
+      ('MRT-10002','TA-118','Neha Iyer','refunds@nomadtravel.example','BK-BLR-4102','Kabir Rao','BLR-MAA',18200,'Partial','Schedule change',9000,'Finance Review','Support – Priya','Finance – Rahul',None,'Finance to validate supplier refund',None,'Awaiting supplier',None,None,'Not initiated',None,None,'Rule-based',0.91,'Demo seed record'),
+      ('MRT-10003','TA-204','Aarav Mehta','ops@peakjourneys.example','BK-MUM-3309','Anaya Shah','BOM-GOI',26500,'Full','Passenger cancellation',26500,'Approved – Awaiting Payout','Support – Dev','Finance – Meera',None,'Finance to initiate payout',None,'Confirmed',25000,1500,'Processing',None,None,'Rule-based',0.97,'Demo seed record'),
+      ('MRT-10004','TA-309','Ishita Das','care@skyroute.example','BK-HYD-7710','Arjun Nair','HYD-DEL',14700,'Full','Flight cancellation',14700,'Refund Processed','Support – Dev','Finance – Meera',None,'Communicate outcome to agent',None,'Confirmed',14700,0,'Processed','14700','BTX-938120','Rule-based',0.99,'Demo seed record')]
+    for i,r in enumerate(rows):
+        (mid,aid,an,ae,bid,pax,route,bamt,rt,reason,req,status,so,fo,pr,na,fu,sup,approved,ded,ps,paid,pref,method,conf,src)=r
+        created=(now-timedelta(days=2+i*3)).isoformat(timespec='seconds')
+        c.execute('''INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+          (mid,created,created,'Email' if i%2==0 else 'WhatsApp',aid,an,ae,bid,pax,'SEG-1',route,bamt,rt,reason,req,'INR',status,so,fo,pr,na,fu,None,sup,approved,ded,None,ps,float(paid) if paid else None,pref,method,conf,src,created))
+        c.execute('INSERT INTO interactions VALUES (?,?,?,?,?,?,?)',(str(uuid.uuid4()),mid,created,'Email','Inbound','Initial refund request',src))
+
+def log(c, mid, actor, action, details):
+    c.execute('INSERT INTO audit VALUES (?,?,?,?,?,?)',(str(uuid.uuid4()),mid,datetime.now().isoformat(timespec='seconds'),actor,action,details))
+
+def local_extract(text, channel):
+    def grab(pattern):
+        m=re.search(pattern,text,re.I|re.M); return m.group(1).strip(' .,:;') if m else None
+    booking=grab(r'(?:booking\s*(?:id|ref(?:erence)?)?|pnr)\s*[:#-]?\s*([A-Z0-9-]{5,})')
+    agent_id=grab(r'(?:travel\s*agent\s*id|agent\s*id)\s*[:#-]?\s*([A-Z0-9-]+)')
+    email=grab(r'([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})')
+    amount=grab(r'(?:refund\s*(?:amount)?|amount)\s*[:=]?\s*(?:INR|Rs\.?|₹)?\s*([0-9,]+(?:\.\d{1,2})?)')
+    route=grab(r'\b([A-Z]{3})\s*[-–]\s*([A-Z]{3})\b')
+    passenger=grab(r"(?:passenger|traveller|traveler)\s*(?:name)?\s*[:=]?\s*([A-Za-z][A-Za-z .'-]+)")
+    reason='Flight cancellation' if re.search(r'cancel|cancelled|cancellation',text,re.I) else ('Schedule change' if re.search(r'schedule|reschedule|time change',text,re.I) else ('Passenger cancellation' if re.search(r'passenger.*cancel',text,re.I) else 'Other / needs review'))
+    full='Partial' if re.search(r'partial|part refund',text,re.I) else 'Full'
+    booking_amount=grab(r'(?:booking\s*amount|total\s*booking\s*amount)\s*[:=]?\s*(?:INR|Rs\.?|₹)?\s*([0-9,]+(?:\.\d{1,2})?)')
+    missing=[]
+    if not booking: missing.append('Booking ID')
+    if not agent_id: missing.append('Travel Agent ID')
+    if not email: missing.append('Travel agent email')
+    if not passenger: missing.append('Passenger name/reference')
+    if not route: missing.append('Flight route/segment')
+    # Confidence is a heuristic signal, not calibrated model confidence.
+    extracted=sum(bool(x) for x in [booking,agent_id,email,passenger,route,amount,booking_amount])
+    confidence=round(0.45+0.075*extracted,2)
+    return {'booking_id':booking,'agent_id':agent_id,'agent_email':email,'passenger':passenger,'route':f'{route[0]}-{route[1]}' if route else None,'requested_amount':float(amount.replace(',','')) if amount else None,'booking_amount':float(booking_amount.replace(',','')) if booking_amount else None,'refund_reason':reason,'refund_type':full,'missing':missing,'confidence':confidence,'method':'Local rule-based extraction'}
+
+def ai_extract(text, channel):
+    key=os.getenv('OPENAI_API_KEY')
+    if not key: return local_extract(text,channel)
+    try:
+        from openai import OpenAI
+        client=OpenAI(api_key=key)
+        prompt='Extract a travel refund request into JSON only. Never infer missing values. Keys: booking_id, agent_id, agent_email, passenger, route, requested_amount, booking_amount, refund_reason, refund_type. Amounts numeric or null. Use null for unknown. Text:\n'+text
+        resp=client.responses.create(model=os.getenv('OPENAI_MODEL','gpt-4.1-mini'),input=prompt)
+        raw=resp.output_text
+        data=json.loads(re.search(r'\{.*\}',raw,re.S).group(0))
+        required=['booking_id','agent_id','agent_email','passenger','route']
+        missing=[x.replace('_',' ').title() for x in required if not data.get(x)]
+        data.update({'missing':missing,'confidence':0.85 if len(missing)<=1 else 0.65,'method':'LLM-assisted extraction (review required)'})
+        return data
+    except Exception as e:
+        d=local_extract(text,channel); d['method']='Local fallback (LLM unavailable)'; d['llm_note']=str(e)[:180]; return d
+
+def all_tickets():
+    with conn() as c: return pd.read_sql_query('SELECT * FROM tickets ORDER BY created_at DESC',c)
+
+def money(v): return '—' if pd.isna(v) or v is None else f'₹{float(v):,.2f}'
+
+st.set_page_config(page_title='BharatTrip Refund Operations PoC',page_icon='✈️',layout='wide')
+init_db()
+st.title('✈️ BharatTrip | AI Refund Operations PoC')
+st.caption('Functional proof of concept • Synthetic demo data • Notifications are simulated')
+with st.sidebar:
+    st.header('Demo workspace')
+    role=st.selectbox('Sign in as role',['Support','Finance','Manager'])
+    user=st.selectbox('Demo user', {'Support':['Support – Priya','Support – Dev'],'Finance':['Finance – Rahul','Finance – Meera'],'Manager':['Operations Manager']}[role])
+    st.divider()
+    st.caption('AI extraction mode')
+    st.write('LLM enabled' if os.getenv('OPENAI_API_KEY') else 'Local rule-based fallback')
+    st.caption('Set OPENAI_API_KEY to enable optional LLM extraction.')
+    page=st.radio('Navigate',['Dashboard','New Request Intake','Master Ticket Register','Notifications & Audit','Prototype Guide'])
+
+df=all_tickets()
+if page=='Dashboard':
+    st.subheader(f'{role} Dashboard')
+    if role=='Support':
+        mine=df[df.support_owner==user]
+        team=df
+        handled=len(df[df.support_owner==user])
+        cols=st.columns(5)
+        metrics=[('Team master tickets',len(team)),('My assigned tickets',len(mine)),('Open assigned',len(mine[~mine.status.isin(['Closed','Refund Processed','Rejected'])])),('Pending information',len(mine[mine.status.isin(['Pending Information','Pending Information – Finance'])])),('SLA attention','Configurable')]
+        for col,(label,val) in zip(cols,metrics): col.metric(label,val)
+        st.info('You can view all team tickets. Editing is limited to your assigned Support tickets and Support-owned fields.')
+        tabs=st.tabs(['My Work','Team View','Finance Visibility'])
+        with tabs[0]:
+            st.dataframe(mine[['master_id','booking_id','agent_name','channel','status','pending_reason','next_action','support_owner']],use_container_width=True,hide_index=True)
+        with tabs[1]:
+            st.dataframe(team[['master_id','booking_id','agent_name','channel','status','support_owner','finance_owner','updated_at']],use_container_width=True,hide_index=True)
+        with tabs[2]:
+            st.dataframe(team[['master_id','finance_owner','supplier_status','approved_amount','deduction_amount','payout_status','actual_paid','payout_reference']],use_container_width=True,hide_index=True)
+    elif role=='Finance':
+        cols=st.columns(5)
+        for col,(label,val) in zip(cols,[('Awaiting Finance',len(df[df.status=='Submitted to Finance'])),('In Finance review',len(df[df.status=='Finance Review'])),('Pending supplier',len(df[df.status=='Pending Supplier'])),('Awaiting payout',len(df[df.status=='Approved – Awaiting Payout'])),('Failed / pending payout',len(df[df.payout_status=='Failed']))]): col.metric(label,val)
+        st.warning('Finance owns refund decisions, approved amounts, deductions and payout records.')
+        st.dataframe(df[['master_id','booking_id','agent_name','status','finance_owner','supplier_status','approved_amount','payout_status']],use_container_width=True,hide_index=True)
+    else:
+        cols=st.columns(4)
+        for col,(label,val) in zip(cols,[('Master tickets',len(df)),('Open',len(df[~df.status.isin(['Closed','Refund Processed','Rejected'])])),('Processed',len(df[df.status=='Refund Processed'])),('Reopened',len(df[df.status=='Reopened – Reconsideration']))]): col.metric(label,val)
+        st.dataframe(df[['master_id','booking_id','agent_name','status','support_owner','finance_owner','channel','created_at']],use_container_width=True,hide_index=True)
+    st.subheader('Ticket status distribution')
+    if not df.empty: st.bar_chart(df.status.value_counts())
+
+elif page=='New Request Intake':
+    st.subheader('AI-assisted refund request intake')
+    st.write('Paste an incoming email or WhatsApp message. The prototype extracts available details, flags missing information and checks for possible duplicates.')
+    channel=st.selectbox('Source channel',['Email','WhatsApp','Phone','Portal'])
+    source=st.text_area('Incoming message',height=180,placeholder='Example: Please process a refund for Booking ID BK-12345. Travel Agent ID TA-101. Passenger: Ananya Rao. Route DEL-DXB. Refund amount INR 12500. Contact: agent@example.com. Flight cancelled.')
+    if st.button('Extract details and check duplicates',type='primary',disabled=not source.strip()):
+        result=ai_extract(source,channel); st.session_state['extraction']=result; st.session_state['source_text']=source; st.session_state['source_channel']=channel
+    if 'extraction' in st.session_state:
+        x=st.session_state['extraction']; st.markdown('#### Extraction results')
+        st.caption(f"Method: {x.get('method')} • Heuristic confidence indicator: {x.get('confidence',0):.0%}. This is not a calibrated probability; verify all extracted fields.")
+        fields=['booking_id','agent_id','agent_email','passenger','route','booking_amount','requested_amount','refund_reason','refund_type']
+        labels=['Booking ID','Travel Agent ID','Agent email','Passenger','Route','Booking amount','Requested refund amount','Refund reason','Refund type']
+        edited={}
+        cols=st.columns(3)
+        for i,(f,l) in enumerate(zip(fields,labels)):
+            val=x.get(f)
+            with cols[i%3]:
+                edited[f]=st.text_input(l,value='' if val is None else str(val),key='edit_'+f)
+        missing=[labels[fields.index(f)] for f in ['booking_id','agent_id','agent_email','passenger','route'] if not edited.get(f,'').strip()]
+        if missing: st.warning('Missing information: '+', '.join(missing)+'. Ticket can still be created as Pending Information.')
+        else: st.success('Minimum intake fields are present. Support should still verify the booking and agent.')
+        current=all_tickets()
+        possible=current[(current.booking_id.astype(str).str.upper()==edited['booking_id'].strip().upper()) & (current.agent_id.astype(str).str.upper()==edited['agent_id'].strip().upper())] if edited['booking_id'] and edited['agent_id'] else pd.DataFrame()
+        if not possible.empty:
+            st.warning('Potential duplicate detected. Same agent and booking already exist. Verify passenger/segment and claim before linking; do not auto-merge.')
+            st.dataframe(possible[['master_id','passenger','segment','status','created_at']],use_container_width=True,hide_index=True)
+        if st.button('Create master ticket',type='primary'):
+            mid='MRT-'+str(int(datetime.now().timestamp()))[-7:]
+            status='Pending Information' if missing else 'Verification Required'
+            try:
+                ba=float(edited['booking_amount']) if edited['booking_amount'].strip() else None
+                ra=float(edited['requested_amount']) if edited['requested_amount'].strip() else None
+            except ValueError: st.error('Amounts must be numeric.'); st.stop()
+            with conn() as c:
+                now=datetime.now().isoformat(timespec='seconds')
+                c.execute('''INSERT INTO tickets (master_id,created_at,original_request_at,channel,agent_id,agent_name,agent_email,booking_id,passenger,route,booking_amount,refund_type,refund_reason,requested_amount,currency,status,support_owner,finance_owner,pending_reason,next_action,extraction_method,confidence,source_text,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (mid,now,now,st.session_state['source_channel'],edited['agent_id'],edited['agent_email'].split('@')[0].replace('.',' ').title() if edited['agent_email'] else 'Unverified',edited['agent_email'],edited['booking_id'],edited['passenger'],edited['route'],ba,edited['refund_type'] or 'Full',edited['refund_reason'] or 'Other / needs review',ra,'INR',status,user,None,'Missing: '+', '.join(missing) if missing else None,'Support to verify booking and agent' if not missing else 'Contact agent for missing details',x.get('method'),x.get('confidence'),st.session_state['source_text'],now))
+                c.execute('INSERT INTO interactions VALUES (?,?,?,?,?,?,?)',(str(uuid.uuid4()),mid,now,st.session_state['source_channel'],'Inbound','Original refund request',st.session_state['source_text']))
+                log(c,mid,user,'Master ticket created',f'Status={status}; extraction={x.get("method")}')
+            st.success(f'Master ticket {mid} created with status: {status}.')
+            st.session_state.pop('extraction',None)
+
+elif page=='Master Ticket Register':
+    st.subheader('Master ticket register')
+    search=st.text_input('Search by Master Ticket ID, Booking ID, Agent ID or agent name')
+    view=df.copy()
+    if search:
+        mask=False
+        for col in ['master_id','booking_id','agent_id','agent_name']:
+            mask=mask | view[col].astype(str).str.contains(search,case=False,na=False)
+        view=view[mask]
+    st.dataframe(view[['master_id','booking_id','agent_name','agent_id','channel','status','support_owner','finance_owner','pending_reason','next_action','updated_at']],use_container_width=True,hide_index=True)
+    if not view.empty:
+        chosen=st.selectbox('Open master ticket',view.master_id.tolist())
+        row=view[view.master_id==chosen].iloc[0]
+        st.markdown(f'### {chosen} — {row.status}')
+        a,b,c=st.columns(3)
+        a.write('**Agent**'); a.write(f"{row.agent_name} ({row.agent_id})"); a.write(str(row.agent_email))
+        b.write('**Booking**'); b.write(str(row.booking_id)); b.write(str(row.passenger)); b.write(str(row.route))
+        c.write('**Request**'); c.write(str(row.channel)); c.write(str(row.refund_reason)); c.write(money(row.requested_amount))
+        st.markdown('#### Finance processing (read-only to Support)')
+        st.json({'Finance owner':row.finance_owner,'Supplier status':row.supplier_status,'Approved amount':None if pd.isna(row.approved_amount) else row.approved_amount,'Deduction':None if pd.isna(row.deduction_amount) else row.deduction_amount,'Payout status':row.payout_status,'Actual paid':None if pd.isna(row.actual_paid) else row.actual_paid,'Payout reference':row.payout_reference})
+        with conn() as c:
+            interactions=pd.read_sql_query('SELECT created_at,channel,direction,summary FROM interactions WHERE master_id=? ORDER BY created_at DESC',(chosen,))
+            audits=pd.read_sql_query('SELECT created_at,actor,action,details FROM audit WHERE master_id=? ORDER BY created_at DESC',(chosen,))
+        t1,t2=st.tabs(['Interactions','Audit history'])
+        with t1: st.dataframe(interactions,use_container_width=True,hide_index=True)
+        with t2: st.dataframe(audits,use_container_width=True,hide_index=True)
+        st.divider(); st.markdown('#### Authorized actions')
+        if role=='Support' and row.support_owner==user:
+            with st.form('support_update'):
+                new_status=st.selectbox('Support status', [s for s in STATUSES if s in ['Verification Required','Pending Information','Ready for Finance','Submitted to Finance','Pending Information – Finance','Closed','Reopened – Reconsideration']],index=0)
+                pending=st.text_input('Pending reason',value='' if pd.isna(row.pending_reason) else str(row.pending_reason))
+                next_action=st.text_input('Next action',value='' if pd.isna(row.next_action) else str(row.next_action))
+                if st.form_submit_button('Save Support update'):
+                    if new_status=='Closed' and row.status not in ['Refund Processed','Rejected']:
+                        st.error('Closure blocked: Finance outcome must be recorded before Support closes the master ticket.')
+                    else:
+                        with conn() as c:
+                            c.execute('UPDATE tickets SET status=?,pending_reason=?,next_action=?,updated_at=? WHERE master_id=?',(new_status,pending,next_action,datetime.now().isoformat(timespec='seconds'),chosen))
+                            log(c,chosen,user,'Support update',f'{new_status}; {pending}; {next_action}')
+                        st.success('Support update saved.'); st.rerun()
+        elif role=='Finance':
+            with st.form('finance_update'):
+                finance_status=st.selectbox('Finance status',['Finance Review','Pending Supplier','Pending Approval','Pending Information – Finance','Refund Approved','Approved – Awaiting Payout','Refund Processed','Rejected'])
+                supplier=st.selectbox('Supplier confirmation',['Not started','Awaiting supplier','Confirmed','Not applicable'])
+                approved=st.text_input('Approved refund amount (INR)',value='' if pd.isna(row.approved_amount) else str(row.approved_amount))
+                deduction=st.text_input('Deduction amount (INR)',value='' if pd.isna(row.deduction_amount) else str(row.deduction_amount))
+                payout=st.selectbox('Payout status',['Not initiated','Processing','Processed','Failed'])
+                paid=st.text_input('Actual amount paid (INR)',value='' if pd.isna(row.actual_paid) else str(row.actual_paid))
+                pref=st.text_input('Payout transaction reference',value='' if pd.isna(row.payout_reference) else str(row.payout_reference))
+                reason=st.text_input('Decision / deduction / rejection remarks')
+                if st.form_submit_button('Save Finance decision'):
+                    try: av=float(approved) if approved.strip() else None; dv=float(deduction) if deduction.strip() else None; pv=float(paid) if paid.strip() else None
+                    except ValueError: st.error('Amounts must be numeric.'); st.stop()
+                    if finance_status=='Refund Processed' and (pv is None or not pref.strip()): st.error('Actual amount paid and payout transaction reference are mandatory.'); st.stop()
+                    if finance_status=='Rejected' and not reason.strip(): st.error('Rejection reason is mandatory.'); st.stop()
+                    with conn() as c:
+                        c.execute('UPDATE tickets SET status=?,finance_owner=?,supplier_status=?,approved_amount=?,deduction_amount=?,payout_status=?,actual_paid=?,payout_reference=?,pending_reason=?,updated_at=? WHERE master_id=?',(finance_status,user,supplier,av,dv,payout,pv,pref or None,reason or None,datetime.now().isoformat(timespec='seconds'),chosen))
+                        log(c,chosen,user,'Finance decision',f'{finance_status}; approved={av}; payout={payout}; remarks={reason}')
+                    st.success('Finance update saved.'); st.rerun()
+        else:
+            st.info('Manager view is read-only in this PoC.')
+
+elif page=='Notifications & Audit':
+    st.subheader('Response templates and simulated notifications')
+    d=all_tickets()
+    if not d.empty:
+        mid=st.selectbox('Select master ticket',d.master_id.tolist())
+        r=d[d.master_id==mid].iloc[0]
+        template=st.selectbox('Choose response template',list(TEMPLATES))
+        body=TEMPLATES[template].format(agent=r.agent_name or 'Travel Agent',booking=r.booking_id or 'your booking',missing=r.pending_reason or 'the required details',ticket=mid)
+        body=st.text_area('Message preview',body,height=130)
+        recipient=st.text_input('Recipient email',value='' if pd.isna(r.agent_email) else str(r.agent_email))
+        if st.button('Simulate sending notification',type='primary'):
+            if '@' not in recipient: st.error('Enter a valid recipient email.'); st.stop()
+            with conn() as c:
+                c.execute('INSERT INTO notifications VALUES (?,?,?,?,?,?,?,?)',(str(uuid.uuid4()),mid,datetime.now().isoformat(timespec='seconds'),recipient,template,body,'Simulated – not sent',user))
+                c.execute('INSERT INTO interactions VALUES (?,?,?,?,?,?,?)',(str(uuid.uuid4()),mid,datetime.now().isoformat(timespec='seconds'),'Email','Outbound',template,body))
+                log(c,mid,user,'Notification simulated',f'{template} to {recipient}')
+            st.success('Notification recorded as simulated. No email was sent.')
+    with conn() as c:
+        notes=pd.read_sql_query('SELECT * FROM notifications ORDER BY created_at DESC',c)
+        audit=pd.read_sql_query('SELECT * FROM audit ORDER BY created_at DESC LIMIT 100',c)
+    st.markdown('#### Notification log'); st.dataframe(notes,use_container_width=True,hide_index=True)
+    st.markdown('#### Recent audit log'); st.dataframe(audit,use_container_width=True,hide_index=True)
+
+else:
+    st.subheader('Prototype guide and known limitations')
+    st.markdown('''
+**What works in this PoC**
+- Intake from pasted Email, WhatsApp, Phone or Portal text.
+- Rule-based extraction without credentials; optional LLM extraction when `OPENAI_API_KEY` is configured.
+- Missing-field checks, candidate duplicate flagging, master ticket creation and SQLite persistence.
+- Separate Support, Finance and Manager demo views.
+- Finance-owned fields are displayed read-only in Support workspace.
+- Status changes, audit history, interaction history and simulated response notifications.
+
+**Important limitations**
+- Demo role selection is not production authentication. Real deployment requires SSO, server-side authorization and secure audit controls.
+- Extraction confidence is a heuristic indicator, not a calibrated probability. All fields require human verification.
+- Duplicate matching currently flags same Booking ID + Travel Agent ID. It does not automatically merge records; passenger/segment/claim verification remains a human decision.
+- SLA thresholds are provisional and not yet enforced as operational commitments.
+- Email/WhatsApp ingestion, booking-system verification, actual email delivery, payment integrations and document OCR are not connected.
+- All seeded records and example agent details are synthetic.
+''')
+    st.code('''# Run locally\npython -m venv .venv\n# Windows: .venv\\Scripts\\activate\n# macOS/Linux: source .venv/bin/activate\npip install -r requirements.txt\nstreamlit run app.py''',language='bash')
+    st.code('''# Optional LLM extraction\n# Windows PowerShell\n$env:OPENAI_API_KEY="your-key"\n# macOS/Linux\nexport OPENAI_API_KEY="your-key"\n# Optional model override\nexport OPENAI_MODEL="gpt-4.1-mini"''',language='bash')
