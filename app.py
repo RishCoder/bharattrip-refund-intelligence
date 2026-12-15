@@ -76,9 +76,9 @@ def local_extract(text, channel):
     agent_name=grab(r'\b(?:agent\s*name|contact\s*name|represented\s+by)\s*(?:is\s+|[:=-]\s*)?([A-Z][a-z]+(?:[ -][A-Z][a-z]+){1,3})(?=[,.;\n]|$)')
     if not agent_name:
         agent_name=grab(r'\b(?:Regards|Thanks|Thank you),?\s*\n\s*([A-Z][a-z]+(?:[ -][A-Z][a-z]+){1,3})(?=[,.;\n]|$)')
-    agency_name=grab(r'\b(?:travel\s*agency|agency|company)\s*(?:is\s+|[:=-]\s*)?([A-Z][A-Za-z0-9&.''-]*(?:\s+[A-Z][A-Za-z0-9&.''-]*){0,5})(?=[,.;\n]|$)')
+    agency_name=grab(r"\b(?:travel\s*agency|agency|company)\s*(?:is\s+|[:=-]\s*)?([A-Z][A-Za-z0-9&'.-]*(?:\s+[A-Z][A-Za-z0-9&'.-]*){0,5})(?=[,.;\n]|$)")
     if not agency_name:
-        agency_name=grab(r'\b(?:from|we are)\s+([A-Z][A-Za-z0-9&.''-]*(?:\s+[A-Z][A-Za-z0-9&.''-]*){0,5})\s+(?:travel agency|travel agents?)\b')
+        agency_name=grab(r"\b(?:from|we are)\s+([A-Z][A-Za-z0-9&'.-]*(?:\s+[A-Z][A-Za-z0-9&'.-]*){0,5})\s+(?:travel agency|travel agents?)\b")
 
     amount=grab(r'\b(?:requested\s+refund\s+amount|refund\s+amount|refund)\s*(?:is\s+|[:=]\s*)?(?:INR|Rs\.?|₹)?\s*([0-9][0-9,]*(?:\.\d{1,2})?)')
     booking_amount=grab(r'\b(?:total\s+booking\s+amount|booking\s+amount)\s*(?:is\s+|[:=]\s*)?(?:INR|Rs\.?|₹)?\s*([0-9][0-9,]*(?:\.\d{1,2})?)')
@@ -88,7 +88,7 @@ def local_extract(text, channel):
     if airport:
         route=f'{airport.group(1)}-{airport.group(2)}'
     else:
-        city=re.search(r'\b(?:from\s+)?([A-Z][A-Za-z .''-]{1,35}?)\s+to\s+([A-Z][A-Za-z .''-]{1,35}?)(?=[.,;\n]|$)',text)
+        city=re.search(r"\b(?:from\s+)?([A-Z][A-Za-z .'-]{1,35}?)\s+to\s+([A-Z][A-Za-z .'-]{1,35}?)(?=[.,;\n]|$)",text)
         if city:
             route=f'{city.group(1).strip()} to {city.group(2).strip()}'
 
@@ -258,7 +258,7 @@ elif page=='Master Ticket Register':
     view=df.copy()
     if search:
         mask=False
-        for col in ['master_id','booking_id','agent_id','agent_name']:
+        for col in ['master_id','booking_id','agent_id','agent_name','agency_name']:
             mask=mask | view[col].astype(str).str.contains(search,case=False,na=False)
         view=view[mask]
     st.dataframe(view[['master_id','booking_id','agent_name','agency_name','agent_id','channel','status','support_owner','finance_owner','pending_reason','next_action','updated_at']],use_container_width=True,hide_index=True)
